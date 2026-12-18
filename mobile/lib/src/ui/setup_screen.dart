@@ -5,7 +5,7 @@ import '../config_store.dart';
 
 /// First-run screen: where is the server and what is the API token.
 class SetupScreen extends StatefulWidget {
-  const SetupScreen({super.key, required this.onSave, this.initial, this.onDemo});
+  const SetupScreen({super.key, required this.onSave, this.initial, this.onDemo, this.defaultUrl});
 
   static const urlKey = Key('setup-url');
   static const tokenKey = Key('setup-token');
@@ -18,13 +18,16 @@ class SetupScreen extends StatefulWidget {
   /// Starts the app on built-in sample data (no server needed).
   final VoidCallback? onDemo;
 
+  /// Suggested server address when nothing is saved yet (web: the page's origin).
+  final String? defaultUrl;
+
   @override
   State<SetupScreen> createState() => _SetupScreenState();
 }
 
 class _SetupScreenState extends State<SetupScreen> {
   final _form = GlobalKey<FormState>();
-  late final _url = TextEditingController(text: widget.initial?.url ?? 'https://');
+  late final _url = TextEditingController(text: widget.initial?.url ?? widget.defaultUrl ?? 'https://');
   late final _token = TextEditingController(text: widget.initial?.token);
   bool _obscure = true;
 

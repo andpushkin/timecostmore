@@ -8,6 +8,8 @@ listen = "127.0.0.1:8787"
 db_path = "sieve.db"
 # Messages the AI hid are deleted after this many days.
 hidden_retention_days = 14
+# Serve the web app (Flutter web build) at /. The Docker image ships it at /srv/web.
+# web_root = "/srv/web"
 
 [ai]
 # claude-opus-5-5 is the most accurate; claude-haiku-5-5 is ~40x cheaper and fine for most filtering.

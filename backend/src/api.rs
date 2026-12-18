@@ -1,14 +1,14 @@
-//! REST + SSE API for the owner's mobile app.
+//! REST + SSE API for the owner's mobile app, and optionally the web build of that app.
 
 use crate::model::*;
 use crate::pipeline::Pipeline;
 use crate::store::Store;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures::Stream;
 use serde::Deserialize;
@@ -43,6 +43,20 @@ pub fn router(state: AppState) -> Router {
         .merge(owner)
         .merge(ingest)
         .with_state(state)
+}
+
+/// Serves the Flutter web build from `root` for every path the API doesn't own.
+/// Unknown page paths get `index.html` so the app can route them; unknown `/v1/*` paths stay 404.
+pub fn with_web(app: Router, root: &std::path::Path) -> Router {
+    use tower_http::services::{ServeDir, ServeFile};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    let files = ServeDir::new(root).fallback(ServeFile::new(root.join("index.html")));
+    let web = Router::new()
+        .fallback_service(files)
+        // Revalidate on every load so a new deploy isn't hidden behind a stale bundle.
+        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
+        .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")));
+    app.route("/v1/{*rest}", any(|| async { StatusCode::NOT_FOUND })).merge(web)
 }
 
 // ---------- auth ----------

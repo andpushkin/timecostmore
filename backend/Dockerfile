@@ -1,15 +1,18 @@
 # syntax=docker/dockerfile:1.7
+# Build context is the REPO ROOT (the image also bundles the Flutter web app from mobile/).
+# backend/Dockerfile.dockerignore allow-lists what enters the build (no signing keys, no build dirs).
 # Targets:
-#   docker build --target test    backend            # run the test suite
-#   docker build --target export  --output ../dist backend   # copy the release binary to ../dist/sieve
-#   docker build                  -t sieve backend   # runtime image (default, last stage)
+#   docker build -f backend/Dockerfile --target test .                         # backend test suite
+#   docker build -f backend/Dockerfile --target export --output dist .         # dist/sieve (Linux binary)
+#   docker build -f backend/Dockerfile --target web-export --output dist/web . # dist/web (static web app)
+#   docker build -f backend/Dockerfile -t sieve .                              # runtime image (default)
 
 FROM rust:1-slim AS base
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-COPY tests ./tests
-COPY sieve.example.toml ./
+COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/src ./src
+COPY backend/tests ./tests
+COPY backend/sieve.example.toml ./
 
 FROM base AS test
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -24,9 +27,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS export
 COPY --from=build /sieve /sieve
 
+# The same Dart code as the Android/iOS apps, compiled for browsers.
+FROM ghcr.io/cirruslabs/flutter:3.44.0 AS web
+WORKDIR /app
+COPY mobile/pubspec.yaml mobile/pubspec.lock ./
+RUN flutter pub get
+COPY mobile/lib ./lib
+COPY mobile/web ./web
+RUN flutter build web --release --no-web-resources-cdn && cp -r build/web /web
+
+FROM scratch AS web-export
+COPY --from=web /web /
+
 # rustls + bundled SQLite: only libc/libgcc needed at runtime.
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 COPY --from=build /sieve /usr/local/bin/sieve
+COPY --from=web /web /srv/web
 WORKDIR /data
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/sieve", "/config/sieve.toml"]

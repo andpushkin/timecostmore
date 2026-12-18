@@ -14,6 +14,9 @@ pub struct Config {
     pub db_path: String,
     #[serde(default = "default_retention")]
     pub hidden_retention_days: u32,
+    /// Directory with the Flutter web build; when set, the app is served at `/`.
+    #[serde(default)]
+    pub web_root: Option<String>,
     #[serde(default)]
     pub ai: AiConfig,
     pub matrix: Option<MatrixToml>,
@@ -133,6 +136,13 @@ mod tests {
         assert_eq!((c.listen.as_str(), c.db_path.as_str(), c.hidden_retention_days), ("127.0.0.1:8787", "sieve.db", 14));
         assert_eq!(c.ai, AiConfig::default());
         assert!(c.matrix.is_none());
+        assert_eq!(c.web_root, None, "web app is off unless configured");
+    }
+
+    #[test]
+    fn web_root_is_configurable() {
+        let c = Config::parse("web_root = \"/srv/web\"").unwrap();
+        assert_eq!(c.web_root.as_deref(), Some("/srv/web"));
     }
 
     #[test]

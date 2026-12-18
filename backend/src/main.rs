@@ -1,4 +1,4 @@
-use sieve::api::{AppState, router};
+use sieve::api::{AppState, router, with_web};
 use sieve::classifier::claude::ClaudeClassifier;
 use sieve::classifier::{Classifier, ClassifyError, Fixed};
 use sieve::config::Config;
@@ -54,12 +54,20 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = router(AppState {
+    let mut app = router(AppState {
         store,
         pipeline,
         api_token: secrets.api_token,
         ingest_token: secrets.ingest_token,
     });
+    match cfg.web_root.as_deref().map(std::path::Path::new) {
+        Some(root) if root.join("index.html").is_file() => {
+            tracing::info!(root = %root.display(), "serving web app at /");
+            app = with_web(app, root);
+        }
+        Some(root) => tracing::warn!(root = %root.display(), "web_root has no index.html; web app not served"),
+        None => {}
+    }
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!(addr = %cfg.listen, "sieve listening");
 

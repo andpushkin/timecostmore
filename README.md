@@ -3,7 +3,7 @@
 [![CI](https://github.com/andrewpushkin/timecostmore/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewpushkin/timecostmore/actions/workflows/ci.yml)
 
 A self-hosted backend that collects your messages from WhatsApp, Telegram, Signal, Instagram and others,
-filters them per contact, and serves them to your own mobile app.
+filters them per contact, and serves them to your own app: Android, iOS and web, all built from one Flutter codebase.
 
 | Policy  | What happens |
 |---------|--------------|
@@ -35,7 +35,8 @@ The host needs only Docker with BuildKit. Every build runs the tests first.
 ```bash
 make test            # backend (cargo test) + mobile (flutter analyze + flutter test)
 make backend         # dist/sieve: Linux binary
-make backend-image   # sieve:latest, the distroless runtime image (~48 MB)
+make web             # dist/web: the web app (static files)
+make backend-image   # sieve:latest, the distroless runtime image with the web app (~105 MB)
 make apk             # dist/sieve-inbox.apk: Android app
 make apk KEYSTORE=upload-keystore.jks KEYPROPS=key.properties   # release-signed APK
 ```
@@ -52,10 +53,10 @@ To run any Flutter command without installing Flutter: `mobile/flutterw flutter 
 
 | Job | What |
 |---|---|
-| Backend | `cargo test` and the binary in Docker; pushes the image `ghcr.io/andrewpushkin/sieve` on push |
+| Backend + web | `cargo test`, the binary and the web app in Docker; pushes the image `ghcr.io/andrewpushkin/sieve` on push |
 | Android | `flutter analyze` + `flutter test` and the signed APK in Docker |
 | iOS (macOS runner, not on PRs) | unsigned device release build, and a Simulator build of the demo |
-| Release | `main` updates the rolling **`demo`** pre-release (APK, iOS Simulator app, backend binary); a `v*` tag makes a versioned release |
+| Release | `main` updates the rolling **`demo`** pre-release (APK, iOS Simulator app, web app zip, backend binary); a `v*` tag makes a versioned release |
 
 APK signing uses the repo secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEY_PROPERTIES` (with `storeFile=upload-keystore.jks`).
 Every build is signed with the same key, so updates install over older versions.
@@ -66,7 +67,8 @@ WhatsApp, Telegram and Signal messages, AI decisions with reasons, and a new sim
 ### Run the backend
 
 ```bash
-cp backend/sieve.example.toml sieve.toml   # remove [matrix] to use HTTP ingest only; set listen = "0.0.0.0:8787"
+cp backend/sieve.example.toml sieve.toml   # remove [matrix] to use HTTP ingest only; set listen = "0.0.0.0:8787",
+                                           # and web_root = "/srv/web" to serve the web app at http://localhost:8787/
 docker run --rm -p 8787:8787 -v $PWD/sieve.toml:/config/sieve.toml:ro -v sieve-data:/data \
   -e SIEVE_API_TOKEN=$(openssl rand -hex 32) -e SIEVE_INGEST_TOKEN=$(openssl rand -hex 32) \
   -e ANTHROPIC_API_KEY=... sieve:latest      # without the key, `ai` senders are shown unfiltered
@@ -74,7 +76,7 @@ docker run --rm -p 8787:8787 -v $PWD/sieve.toml:/config/sieve.toml:ro -v sieve-d
 
 The backend uses about 7 MB of RAM when idle.
 
-## Mobile app (Android now, iOS later)
+## Mobile app (Android now, iOS later; same code as the web app)
 
 `mobile/` is a Flutter app, so one Dart codebase serves both Android and iOS. Its tabs: **Inbox** (live),
 **Hidden** (AI-filtered, with the AI's reason and an "Always show this sender" button), **Contacts** (set
@@ -84,17 +86,31 @@ Android Keystore or iOS Keychain. HTTPS is required, except for `localhost` and 
 **iOS:** Apple's tools run only on macOS, so the iOS build can't run in Docker. On a Mac with Xcode,
 run `cd mobile && flutter build ipa`, or use a macOS CI runner. No code changes are needed.
 
+## Web app
+
+The web app is the same Flutter code as the phone apps (`mobile/lib`), compiled for browsers. Only two things differ, both
+in `mobile/lib/src/platform_web.dart`: HTTP goes through `fetch()` so the live stream works, and the server address
+defaults to the page's own origin. The backend serves it when `web_root` is set: the Docker image ships it at
+`/srv/web`, so add `web_root = "/srv/web"` to `sieve.toml`. It then lives at `/` on the same origin as the API (no CORS).
+Unknown page paths return the app; unknown `/v1/*` paths stay 404. The browser keeps the token in local storage
+(encrypted, but readable by anything running on that origin), so serve it only over HTTPS on a host you control.
+
+`dist/web` (or `sieve-web.zip` from the release) also works on any static host. There, use **Try the demo**, or enter the
+server URL. A server on another origin would need CORS, which sieve does not enable.
+
 ## Deploy with bridges
 
 1. `cd deploy`, create `.env` (see the header of `docker-compose.yml`) and `sieve.toml`
-   (copy `backend/sieve.example.toml`; set `[matrix] homeserver = "http://tuwunel:8008"`, `listen = "0.0.0.0:8787"`, `db_path = "/data/sieve.db"`).
+   (copy `backend/sieve.example.toml`; set `[matrix] homeserver = "http://tuwunel:8008"`, `listen = "0.0.0.0:8787"`, `db_path = "/data/sieve.db"`,
+   and `web_root = "/srv/web"` for the web app).
 2. `docker compose up -d tuwunel`, create your Matrix user, and get its access token → `SIEVE_MATRIX_ACCESS_TOKEN`.
 3. Start each bridge once to generate `bridges/<name>/config.yaml`, set the homeserver address/domain, then
    register its `registration.yaml` with Tuwunel (admin room: `!admin appservices register` with the YAML).
    Follow each bridge's current docs at docs.mau.fi; they are the source of truth.
 4. `docker compose up -d`, then DM the bridge bot (`@whatsappbot:<server>`), send `login`, and scan the QR code with WhatsApp.
    For Telegram, `login` and enter your phone code.
-5. Put TLS in front of port 8787 (Caddy: `sieve.example.com { reverse_proxy 127.0.0.1:8787 }`).
+5. Put TLS in front of port 8787 (Caddy: `sieve.example.com { reverse_proxy 127.0.0.1:8787 }`). The web app is then at
+   `https://sieve.example.com/`.
 
 ## API (for the mobile app)
 

@@ -4,6 +4,7 @@ import '../api.dart';
 import '../config_store.dart';
 import '../controller.dart';
 import '../demo.dart';
+import '../platform.dart';
 import 'home_screen.dart';
 import 'setup_screen.dart';
 
@@ -87,7 +88,7 @@ class _SieveAppState extends State<SieveApp> {
       home: _loading
           ? const Scaffold(body: Center(child: CircularProgressIndicator()))
           : _controller == null
-              ? SetupScreen(onSave: _save, initial: _config, onDemo: _startDemo)
+              ? SetupScreen(onSave: _save, initial: _config, onDemo: _startDemo, defaultUrl: defaultServerUrl())
               : HomeScreen(controller: _controller!, onSignOut: _signOut, demo: _demo != null),
     );
   }

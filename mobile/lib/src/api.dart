@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
+import 'platform.dart';
 import 'sse.dart';
 
 class ApiException implements Exception {
@@ -22,7 +23,7 @@ class UnauthorizedException extends ApiException {
 class SieveApi {
   SieveApi(String baseUrl, this.token, {http.Client? client})
       : base = Uri.parse(baseUrl.trim().replaceAll(RegExp(r'/+$'), '')),
-        _client = client ?? http.Client();
+        _client = client ?? defaultHttpClient();
 
   final Uri base;
   final String token;

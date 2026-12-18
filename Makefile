@@ -3,22 +3,29 @@
 
 comma := ,
 
-.PHONY: all test backend-test backend backend-image mobile-test apk clean
+.PHONY: all test backend-test backend backend-image web mobile-test apk clean
 
-all: test backend apk
+all: test backend web apk
 
 test: backend-test mobile-test
 
+# The backend image is built from the repo root: it also bundles the web app from mobile/.
+BACKEND := docker build -f backend/Dockerfile
+
 backend-test:
-	docker build --target test backend
+	$(BACKEND) --target test .
 
 # Static-ish Linux binary at dist/sieve
 backend:
-	docker build --target export --output dist backend
+	$(BACKEND) --target export --output dist .
 
-# Runtime image (distroless, ~48 MB) used by deploy/docker-compose.yml
+# Web app (same Flutter code as the phone apps) at dist/web
+web:
+	$(BACKEND) --target web-export --output dist/web .
+
+# Runtime image (distroless: server + web app at /srv/web) used by deploy/docker-compose.yml
 backend-image:
-	docker build -t sieve:latest backend
+	$(BACKEND) -t sieve:latest .
 
 mobile-test:
 	docker build --target test mobile

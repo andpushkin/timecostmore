@@ -1,0 +1,11 @@
+# Allow-list: only these paths from the repo root enter the build.
+*
+!backend/Cargo.toml
+!backend/Cargo.lock
+!backend/src
+!backend/tests
+!backend/sieve.example.toml
+!mobile/pubspec.yaml
+!mobile/pubspec.lock
+!mobile/lib
+!mobile/web

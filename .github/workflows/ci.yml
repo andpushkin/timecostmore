@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   backend:
-    name: Backend (Rust, Docker)
+    name: Backend + web app (Rust, Flutter web, Docker)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -28,7 +28,8 @@ jobs:
       - name: Test
         uses: docker/build-push-action@v6
         with:
-          context: backend
+          context: .
+          file: backend/Dockerfile
           target: test
           cache-from: type=gha,scope=backend
           cache-to: type=gha,scope=backend,mode=max
@@ -36,7 +37,8 @@ jobs:
       - name: Export Linux binary
         uses: docker/build-push-action@v6
         with:
-          context: backend
+          context: .
+          file: backend/Dockerfile
           target: export
           outputs: type=local,dest=dist
           cache-from: type=gha,scope=backend
@@ -45,6 +47,22 @@ jobs:
         with:
           name: sieve-linux-amd64
           path: dist/sieve
+          if-no-files-found: error
+
+      - name: Export web app
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          target: web-export
+          outputs: type=local,dest=dist/web
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sieve-web
+          path: dist/web
           if-no-files-found: error
 
       - name: Log in to GHCR
@@ -68,7 +86,8 @@ jobs:
       - name: Build (and on push, publish) runtime image
         uses: docker/build-push-action@v6
         with:
-          context: backend
+          context: .
+          file: backend/Dockerfile
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -171,6 +190,7 @@ jobs:
           mkdir -p out
           cp artifacts/sieve-inbox-apk/sieve-inbox.apk out/
           cp artifacts/sieve-linux-amd64/sieve out/sieve-linux-amd64
+          (cd artifacts/sieve-web && zip -qr ../../out/sieve-web.zip .)
           if [ -f artifacts/sieve-ios-simulator/sieve-ios-simulator.zip ]; then
             cp artifacts/sieve-ios-simulator/sieve-ios-simulator.zip out/
           fi
@@ -184,6 +204,7 @@ jobs:
 
           - sieve-inbox.apk: Android app. Open it and tap \"Try the demo\" to use built-in sample data, no server needed.
           - sieve-ios-simulator.zip: iOS app for the Simulator on a Mac (unzip, then drag Runner.app onto a booted simulator).
+          - sieve-web.zip: the same app for browsers. The container image serves it at / (web_root = \"/srv/web\"); on any static host, tap \"Try the demo\".
           - sieve-linux-amd64: backend binary. The container image is ghcr.io/${GITHUB_REPOSITORY_OWNER}/sieve."
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --notes "$notes" --verify-tag

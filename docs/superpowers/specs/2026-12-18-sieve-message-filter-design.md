@@ -174,3 +174,23 @@ must be written in a language that is shared with iOS.
 - **iOS can't be built in Docker** (Xcode is macOS-only); it builds from the same code on a Mac or macOS CI.
 - Phase 2: push notifications while the app is in the background (FCM/APNs or UnifiedPush), which needs a backend
   push hook.
+
+## 8. Addendum (2026-12-18): web frontend sharing the mobile code
+
+User requirement: a web frontend that shares code with the mobile app.
+
+- **Approach (chosen):** Flutter web from the same `mobile/` project. All of `lib/` is shared: models, API client,
+  SSE parser, controller, UI and demo mode. Alternatives rejected: a separate TypeScript/React app (no shared code), and
+  sharing only Dart logic under a different UI (two UIs to maintain for one user).
+- **Platform differences** are confined to `lib/src/platform*.dart` and chosen by conditional import:
+  browsers use a `fetch()`-based HTTP client (`fetch_client`, CORS mode) because the default XHR client buffers
+  responses and SSE would never arrive; the server URL defaults to the page origin.
+- **Hosting:** the backend serves the build when `web_root` is set (tower-http `ServeDir`), giving one origin for
+  app and API: no CORS, and TLS comes from the existing reverse proxy. Unknown non-API paths return `index.html`;
+  unknown `/v1/*` paths stay 404. Responses carry `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
+- **Build:** the backend Dockerfile builds from the repo root and compiles the web app in a Flutter stage;
+  `backend/Dockerfile.dockerignore` allow-lists the inputs so Android signing keys never enter the build. The runtime
+  image ships the app at `/srv/web` (~105 MB in total). CanvasKit is bundled (`--no-web-resources-cdn`), so the page loads
+  nothing from third-party CDNs.
+- **Known limit:** the browser keeps the API token in local storage (flutter_secure_storage web: encrypted, with the key
+  on the same origin), which is weaker than Keystore/Keychain. Serve only over HTTPS on a host you control.

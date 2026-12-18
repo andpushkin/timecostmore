@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sieve_inbox/src/api.dart';
+import 'package:sieve_inbox/src/platform.dart';
 import 'package:sieve_inbox/src/config_store.dart';
 import 'package:sieve_inbox/src/controller.dart';
 import 'package:sieve_inbox/src/models.dart';
@@ -75,6 +76,25 @@ void main() {
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
     expect(find.byKey(HomeScreen.instructionsKey), findsOneWidget);
+  });
+
+  testWidgets('setup pre-fills the server URL (web: the page origin), saved config wins', (tester) async {
+    String urlField() => tester.widget<TextField>(find.descendant(of: find.byKey(SetupScreen.urlKey), matching: find.byType(TextField))).controller!.text;
+
+    await tester.pumpWidget(MaterialApp(home: SetupScreen(onSave: (_) {}, defaultUrl: 'https://inbox.example.com')));
+    expect(urlField(), 'https://inbox.example.com');
+
+    await tester.pumpWidget(MaterialApp(
+        home: SetupScreen(
+            key: UniqueKey(),
+            onSave: (_) {},
+            defaultUrl: 'https://inbox.example.com',
+            initial: const ServerConfig(url: 'https://saved.example.com', token: ''))));
+    expect(urlField(), 'https://saved.example.com');
+  });
+
+  test('outside a browser there is no page origin to suggest', () {
+    expect(defaultServerUrl(), isNull);
   });
 
   testWidgets('setup offers a demo without a server', (tester) async {

@@ -31,7 +31,9 @@ services:
       - ./bridges/telegram:/data
 
   sieve:
-    build: ../backend
+    build:
+      context: ..                    # repo root: the image also bundles the web app from mobile/
+      dockerfile: backend/Dockerfile
     restart: unless-stopped
     depends_on: [tuwunel]
     env_file: .env
@@ -39,7 +41,7 @@ services:
       - ./sieve.toml:/config/sieve.toml:ro
       - sieve:/data
     ports:
-      - "127.0.0.1:8787:8787"   # put Caddy/nginx with TLS in front for the phone
+      - "127.0.0.1:8787:8787"   # put Caddy/nginx with TLS in front for the phone and the web app
 
 volumes:
   tuwunel:
