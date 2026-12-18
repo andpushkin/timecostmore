@@ -1,6 +1,6 @@
 # Sieve
 
-[![CI](https://github.com/andrewpushkin/timecostmore/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewpushkin/timecostmore/actions/workflows/ci.yml)
+[![CI](https://github.com/andpushkin/timecostmore/actions/workflows/ci.yml/badge.svg)](https://github.com/andpushkin/timecostmore/actions/workflows/ci.yml)
 
 A self-hosted backend that collects your messages from WhatsApp, Telegram, Signal, Instagram and others,
 filters them per contact, and serves them to your own app: Android, iOS and web, all built from one Flutter codebase.
@@ -57,7 +57,7 @@ To run any Flutter command without installing Flutter: `mobile/flutterw flutter 
 
 | Job | What |
 |---|---|
-| Backend + web | `cargo test`, the binary and the web app in Docker; pushes the image `ghcr.io/andrewpushkin/sieve` on push |
+| Backend + web | `cargo test`, the binary and the web app in Docker; pushes the image `ghcr.io/andpushkin/sieve` on push |
 | Android | `flutter analyze` + `flutter test` and the signed APK in Docker |
 | iOS (macOS runner, not on PRs) | unsigned device release build, and a Simulator build of the demo |
 | Release | `main` updates the rolling **`demo`** pre-release (APK, iOS Simulator app, web app zip, backend binary); a `v*` tag makes a versioned release |
