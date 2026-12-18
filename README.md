@@ -83,6 +83,32 @@ come in only through `POST /v1/ingest` with a forwarder token (Settings → New 
 A database from the earlier single-user version is refused at startup ("move it aside"): its data has no account to
 belong to.
 
+### Settings and secrets
+
+**All settings live in the SQLite database** (`SIEVE_DB`, `/data/sieve.db` in the image). `sieve.toml` is only an
+import format: a mounted `/config/sieve.toml` is imported into a database that has no settings yet, and ignored
+afterwards (with a warning if it differs). To change settings later:
+
+```bash
+docker compose exec sieve sieve config show
+docker compose exec sieve sieve config set ai.model claude-haiku-5-5
+docker compose exec sieve sieve config set auth.registration false
+docker compose exec sieve sieve config import /config/sieve.toml   # replace everything with the file
+docker compose restart sieve                                       # settings apply on restart
+```
+
+Values are JSON or plain text; whole sections work too
+(`sieve config set bridges '[{"network":"whatsapp","name":"WhatsApp","url":"http://mautrix-whatsapp:29318"}]'`).
+Typos and wrong types are refused.
+
+**The database holds hashes, not secrets.** Account passwords are Argon2id hashes. Session tokens and forwarder tokens
+are SHA-256 hashes (the app gets the token once). Each account's Matrix password is derived with HMAC-SHA256 from
+`SIEVE_SECRET_KEY` and never stored. Matrix access tokens are kept in memory and fetched again by signing in after a
+restart. The secrets sieve has to *send* to other services can't be hashes, so they come only from the environment
+and are never written to the database: `ANTHROPIC_API_KEY`, `SIEVE_GOOGLE_CLIENT_SECRET`,
+`SIEVE_MATRIX_REGISTRATION_TOKEN`, `SIEVE_BRIDGE_SECRET`, `SIEVE_SECRET_KEY`. WhatsApp and Telegram sessions are kept by
+the bridges in their own databases.
+
 The backend uses about 7 MB of RAM when idle.
 
 ## Mobile app (Android now, iOS later; same code as the web app)
@@ -118,7 +144,8 @@ server URL. A server on another origin would need CORS, which sieve does not ena
 ## Deploy with bridges
 
 1. `cd deploy`, create `.env` (see the header of `docker-compose.yml`) and `sieve.toml` (copy
-   `backend/sieve.example.toml`; set `listen = "0.0.0.0:8787"`, `db_path = "/data/sieve.db"` and `public_url`).
+   `backend/sieve.example.toml`; set `listen = "0.0.0.0:8787"` and `public_url`). It's imported into the database on
+   first start; see "Settings and secrets" for changing settings later.
 2. Start each bridge once (`docker compose up mautrix-whatsapp`, then the same for `mautrix-telegram`) to generate
    `bridges/<name>/config.yaml`, then edit it:
    ```yaml

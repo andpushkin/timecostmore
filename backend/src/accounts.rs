@@ -19,7 +19,6 @@ pub struct Account {
     pub password_hash: Option<String>,
     pub google_sub: Option<String>,
     pub matrix_user_id: Option<String>,
-    pub matrix_access_token: Option<String>,
     pub matrix_created_at: Option<i64>,
 }
 
@@ -67,7 +66,7 @@ pub fn hash_token(token: &str) -> String {
 }
 
 const ACCOUNT_COLS: &str =
-    "id, email, name, password_hash, google_sub, matrix_user_id, matrix_access_token, matrix_created_at";
+    "id, email, name, password_hash, google_sub, matrix_user_id, matrix_created_at";
 
 fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     Ok(Account {
@@ -77,8 +76,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         password_hash: r.get(3)?,
         google_sub: r.get(4)?,
         matrix_user_id: r.get(5)?,
-        matrix_access_token: r.get(6)?,
-        matrix_created_at: r.get(7)?,
+        matrix_created_at: r.get(6)?,
     })
 }
 
@@ -126,10 +124,11 @@ impl Db {
         self.account_where("google_sub = ?1", &sub)
     }
 
-    pub fn set_matrix(&self, id: i64, user_id: &str, access_token: &str, created_at: i64) -> anyhow::Result<()> {
+    /// Records the account's Matrix user. Its password is derived, its access token kept in memory: neither is stored.
+    pub fn set_matrix(&self, id: i64, user_id: &str, created_at: i64) -> anyhow::Result<()> {
         self.lock().execute(
-            "UPDATE accounts SET matrix_user_id = ?2, matrix_access_token = ?3, matrix_created_at = ?4 WHERE id = ?1",
-            (id, user_id, access_token, created_at),
+            "UPDATE accounts SET matrix_user_id = ?2, matrix_created_at = ?3 WHERE id = ?1",
+            (id, user_id, created_at),
         )?;
         Ok(())
     }
@@ -137,7 +136,7 @@ impl Db {
     pub fn accounts_with_matrix(&self) -> anyhow::Result<Vec<Account>> {
         let conn = self.lock();
         let mut stmt =
-            conn.prepare(&format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE matrix_access_token IS NOT NULL ORDER BY id"))?;
+            conn.prepare(&format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE matrix_user_id IS NOT NULL ORDER BY id"))?;
         let rows = stmt.query_map([], row_to_account)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -260,13 +259,56 @@ mod tests {
     }
 
     #[test]
-    fn matrix_identity_is_stored() {
+    fn matrix_identity_is_stored_without_a_token() {
         let db = Db::open_memory().unwrap();
         let a = db.create_account(Some("a@x.io"), Some("h"), None, None).unwrap();
         assert!(db.accounts_with_matrix().unwrap().is_empty());
-        db.set_matrix(a.id, "@sieve_1:hs", "tok", 42).unwrap();
+        db.set_matrix(a.id, "@sieve_1:hs", 42).unwrap();
         let got = db.get_account(a.id).unwrap().unwrap();
-        assert_eq!((got.matrix_user_id.as_deref(), got.matrix_access_token.as_deref(), got.matrix_created_at), (Some("@sieve_1:hs"), Some("tok"), Some(42)));
+        assert_eq!((got.matrix_user_id.as_deref(), got.matrix_created_at), (Some("@sieve_1:hs"), Some(42)));
         assert_eq!(db.accounts_with_matrix().unwrap().len(), 1);
+    }
+
+    /// Every text cell in every table, for checking what the database holds.
+    fn all_cells(db: &Db) -> Vec<String> {
+        let conn = db.lock();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut cells = Vec::new();
+        for t in tables {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+            let n = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..n {
+                    if let Ok(Some(v)) = row.get::<_, Option<String>>(i) {
+                        cells.push(v);
+                    }
+                }
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn database_holds_hashes_not_secrets() {
+        let db = Db::open_memory().unwrap();
+        let password = "correct-horse-battery";
+        let hash = crate::auth::hash_password(password).unwrap();
+        let a = db.create_account(Some("a@x.io"), Some(&hash), None, None).unwrap();
+        let session = db.create_session(a.id).unwrap();
+        let forwarder = db.rotate_ingest_token(a.id).unwrap();
+        db.set_matrix(a.id, "@sieve_1:hs", 42).unwrap();
+        let cells = all_cells(&db);
+        assert!(cells.iter().any(|c| c.starts_with("$argon2id$")), "the password is stored as an Argon2id hash");
+        for secret in [password, session.as_str(), forwarder.as_str()] {
+            assert!(!cells.iter().any(|c| c.contains(secret)), "{secret} must not be stored");
+        }
+        assert!(cells.contains(&hash_token(&session)) && cells.contains(&hash_token(&forwarder)), "tokens are stored hashed");
     }
 }

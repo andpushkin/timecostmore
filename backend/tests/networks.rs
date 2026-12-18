@@ -9,6 +9,15 @@ use sieve::networks::{Bridge, Networks};
 use std::sync::{Arc, Mutex};
 
 const SECRET: &str = "bridge-secret-0123456789";
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+/// What the fake homeserver saw: registered users, their passwords, and successful logins.
+#[derive(Default)]
+struct Matrix {
+    registrations: Vec<String>,
+    passwords: std::collections::HashMap<String, String>,
+    logins: Vec<String>,
+}
 
 /// Requests a fake server received: (method, path-and-query, authorization, body).
 type Log = Arc<Mutex<Vec<(String, String, String, Value)>>>;
@@ -20,19 +29,39 @@ async fn serve(app: axum::Router) -> String {
     url
 }
 
-/// Homeserver: registers anyone with token "regtok"; /sync returns nothing, slowly.
-async fn fake_homeserver(registrations: Arc<Mutex<Vec<String>>>) -> String {
+/// Homeserver: registers anyone with token "regtok", logs in with the registered password; /sync returns nothing, slowly.
+async fn fake_homeserver(mx: Arc<Mutex<Matrix>>) -> String {
     use axum::routing::{get, post};
+    let mx2 = mx.clone();
     let app = axum::Router::new()
+        .route(
+            "/_matrix/client/v3/login",
+            post(move |axum::Json(b): axum::Json<Value>| {
+                let mx = mx2.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let user = b["identifier"]["user"].as_str().unwrap_or("").to_owned();
+                    let mut m = mx.lock().unwrap();
+                    if m.passwords.get(&user).map(String::as_str) == b["password"].as_str() {
+                        m.logins.push(user.clone());
+                        axum::Json(json!({"user_id": user, "access_token": "at2", "device_id": "SIEVE"})).into_response()
+                    } else {
+                        (StatusCode::FORBIDDEN, axum::Json(json!({"errcode": "M_FORBIDDEN", "error": "Invalid password"}))).into_response()
+                    }
+                }
+            }),
+        )
         .route(
             "/_matrix/client/v3/register",
             post(move |axum::Json(b): axum::Json<Value>| {
-                let regs = registrations.clone();
+                let mx = mx.clone();
                 async move {
                     use axum::response::IntoResponse;
                     if b["auth"]["token"] == "regtok" {
                         let user = format!("@{}:hs", b["username"].as_str().unwrap());
-                        regs.lock().unwrap().push(user.clone());
+                        let mut m = mx.lock().unwrap();
+                        m.registrations.push(user.clone());
+                        m.passwords.insert(user.clone(), b["password"].as_str().unwrap().to_owned());
                         axum::Json(json!({"user_id": user, "access_token": "at", "device_id": "D"})).into_response()
                     } else {
                         (StatusCode::UNAUTHORIZED, axum::Json(json!({"session": "s", "flows": [{"stages": ["m.login.registration_token"]}]}))).into_response()
@@ -84,24 +113,63 @@ async fn fake_bridge(log: Log) -> String {
 struct World {
     t: common::TestApp,
     log: Log,
-    registrations: Arc<Mutex<Vec<String>>>,
+    mx: Arc<Mutex<Matrix>>,
+    hs: String,
+}
+
+impl World {
+    fn registrations(&self) -> Vec<String> {
+        self.mx.lock().unwrap().registrations.clone()
+    }
+}
+
+fn hub(db: &sieve::store::Db, pipeline: &Arc<sieve::pipeline::Pipeline>, hs: &str) -> Arc<sieve::hub::Hub> {
+    Arc::new(sieve::hub::Hub::new(
+        db.clone(),
+        pipeline.clone(),
+        hs.into(),
+        "regtok".into(),
+        KEY.into(),
+        sieve::connectors::matrix::default_prefixes(),
+    ))
 }
 
 async fn world() -> World {
     let log: Log = Arc::default();
-    let registrations = Arc::new(Mutex::new(Vec::new()));
-    let hs = fake_homeserver(registrations.clone()).await;
+    let mx = Arc::new(Mutex::new(Matrix::default()));
+    let hs = fake_homeserver(mx.clone()).await;
     let bridge = fake_bridge(log.clone()).await;
+    let hs2 = hs.clone();
     let make: common::MakeNetworks = Box::new(move |db, pipeline| {
-        let hub = Arc::new(sieve::hub::Hub::new(db.clone(), pipeline.clone(), hs, "regtok".into(), sieve::connectors::matrix::default_prefixes()));
-        Networks::new(Some(hub), vec![Bridge { network: "whatsapp".into(), name: "WhatsApp".into(), url: bridge }], SECRET.into())
+        Networks::new(Some(hub(db, pipeline, &hs2)), vec![Bridge { network: "whatsapp".into(), name: "WhatsApp".into(), url: bridge }], SECRET.into())
     });
     let t = common::app(Opts { networks: Some(make), ..Opts::default() });
-    World { t, log, registrations }
+    World { t, log, mx, hs }
 }
 
 fn query(pq: &str, key: &str) -> Option<String> {
     reqwest::Url::parse(&format!("http://x{pq}")).unwrap().query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+}
+
+#[tokio::test]
+async fn after_a_restart_the_matrix_user_signs_in_again_with_its_derived_password() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    let mxid = w.t.db.get_account(u.id).unwrap().unwrap().matrix_user_id.unwrap();
+    assert!(w.mx.lock().unwrap().logins.is_empty(), "registering already gave a token");
+
+    // A restarted server: a new hub over the same database. No token was stored, so it signs in.
+    let restarted = hub(&w.t.db, &w.t.pipeline, &w.hs);
+    assert_eq!(restarted.start_all().unwrap(), 1);
+    for _ in 0..50 {
+        if !w.mx.lock().unwrap().logins.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(w.mx.lock().unwrap().logins, [mxid]);
+    assert_eq!(w.registrations().len(), 1, "no second Matrix user");
 }
 
 #[tokio::test]
@@ -122,12 +190,12 @@ async fn networks_list_creates_matrix_user_and_shows_logins() {
 
     // Asking again reuses the same Matrix user.
     call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
-    assert_eq!(w.registrations.lock().unwrap().len(), 1);
+    assert_eq!(w.registrations().len(), 1);
 
     // Another account gets its own Matrix user, and the bridge is called for that user.
     let b = common::user(&w.t, "b@x.io", Policy::Allow).await;
     call(&w.t.app, req("GET", "/v1/networks", Some(&b.token), None)).await;
-    let regs = w.registrations.lock().unwrap().clone();
+    let regs = w.registrations();
     assert_eq!(regs.len(), 2);
     assert_ne!(regs[0], regs[1]);
     let last = w.log.lock().unwrap().last().unwrap().1.clone();

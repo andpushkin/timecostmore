@@ -1,12 +1,19 @@
-# Sieve configuration. Secrets come from the environment, never from this file:
+# Sieve server settings. They live in the SQLite database (SIEVE_DB, default ./sieve.db): this file is imported
+# into an empty database on first start (`sieve serve sieve.toml`), or any time with `sieve config import sieve.toml`.
+# Afterwards change settings with `sieve config set ai.model claude-haiku-5-5` / `sieve config show`.
+#
+# Secrets are never stored in the database or this file; they come from the environment:
 #   ANTHROPIC_API_KEY                enables the AI filter (without it, `ai` senders are shown, flagged unavailable)
 #   SIEVE_GOOGLE_CLIENT_SECRET       required when [auth.google] is configured
 #   SIEVE_MATRIX_REGISTRATION_TOKEN  required when [matrix] is configured (Tuwunel's registration_token)
+#   SIEVE_SECRET_KEY                 required when [matrix] is configured; at least 32 chars. Each account's Matrix
+#                                    password is derived from it, so no Matrix password or token is stored. Keep it:
+#                                    changing it locks sieve out of the Matrix users it created.
 #   SIEVE_BRIDGE_SECRET              required when [[bridges]] are configured; at least 16 chars, the same value as
 #                                    provisioning.shared_secret in every bridge's config
+# Passwords, session tokens and forwarder tokens are stored only as hashes.
 
 listen = "127.0.0.1:8787"
-db_path = "sieve.db"
 # Messages the AI hid are deleted after this many days.
 hidden_retention_days = 14
 # Serve the web app (Flutter web build) at /. The Docker image ships it at /srv/web.

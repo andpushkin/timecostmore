@@ -247,15 +247,55 @@ fn names_room(names: &mut NameCache, sync: &Value, room: &str) -> Option<String>
     names.rooms.get(room).cloned()
 }
 
+/// The homeserver refused the access token (expired, logged out): sign in again.
+#[derive(Debug, thiserror::Error)]
+#[error("the homeserver rejected the access token")]
+pub struct TokenRejected;
+
+/// The one device sieve uses per Matrix user, so signing in again doesn't pile up devices.
+const DEVICE_ID: &str = "SIEVE";
+
+/// A Matrix user's password, derived from the server's secret key: HMAC-SHA256(key, username), hex.
+/// Nothing needs storing, and the password can't be guessed without the key.
+pub fn derive_password(secret_key: &str, username: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret_key.as_bytes()).expect("HMAC takes any key length");
+    mac.update(b"sieve matrix password\0");
+    mac.update(username.as_bytes());
+    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Signs a Matrix user in with its password, returning a fresh access token (always on the same device).
+pub async fn login_user(http: &reqwest::Client, homeserver: &str, user_id: &str, password: &str) -> anyhow::Result<String> {
+    let url = format!("{}/_matrix/client/v3/login", homeserver.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "type": "m.login.password",
+        "identifier": {"type": "m.id.user", "user": user_id},
+        "password": password,
+        "device_id": DEVICE_ID,
+        "initial_device_display_name": "sieve",
+    });
+    let resp = http.post(&url).json(&body).send().await?;
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    match v["access_token"].as_str() {
+        Some(t) if status.is_success() => Ok(t.to_owned()),
+        _ => anyhow::bail!("matrix login for {user_id} failed: {status}: {}", v["error"].as_str().unwrap_or("")),
+    }
+}
+
 /// Creates a Matrix user with a registration token (user-interactive auth), returning (user id, access token).
-pub async fn register_user(http: &reqwest::Client, homeserver: &str, registration_token: &str, username: &str) -> anyhow::Result<(String, String)> {
+pub async fn register_user(
+    http: &reqwest::Client,
+    homeserver: &str,
+    registration_token: &str,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<(String, String)> {
     let url = format!("{}/_matrix/client/v3/register", homeserver.trim_end_matches('/'));
-    let mut password = [0u8; 24];
-    getrandom::fill(&mut password).expect("OS random number generator");
-    let password: String = password.iter().map(|b| format!("{b:02x}")).collect();
     let mut body = serde_json::json!({
         "username": username, "password": password, "inhibit_login": false,
-        "initial_device_display_name": "sieve",
+        "device_id": DEVICE_ID, "initial_device_display_name": "sieve",
     });
     // Up to three rounds: the initial probe, the registration token, and a dummy stage if the server asks for one.
     for _ in 0..3 {
@@ -369,6 +409,9 @@ async fn sync_once(http: &reqwest::Client, cfg: &MatrixConfig, since: Option<&st
         .send()
         .await?;
     let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(TokenRejected.into());
+    }
     if !status.is_success() {
         anyhow::bail!("sync failed: {status}: {}", resp.text().await.unwrap_or_default());
     }
@@ -378,7 +421,8 @@ async fn sync_once(http: &reqwest::Client, cfg: &MatrixConfig, since: Option<&st
 /// Main loop: generous per-room timeline so gaps (and backfill requests) are rare.
 const MAIN_FILTER: &str = r#"{"room":{"timeline":{"limit":100}}}"#;
 
-/// Runs forever. Errors are logged and retried with exponential backoff (1 s → 60 s).
+/// Runs until the homeserver rejects the access token (the caller signs in again and restarts it).
+/// Other errors are logged and retried with exponential backoff (1 s → 60 s).
 pub async fn run(cfg: MatrixConfig, store: Store, pipeline: Arc<Pipeline>) {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(90))
@@ -401,6 +445,7 @@ pub async fn run(cfg: MatrixConfig, store: Store, pipeline: Arc<Pipeline>) {
                 }
                 break;
             }
+            Err(e) if e.downcast_ref::<TokenRejected>().is_some() => return,
             Err(e) => {
                 tracing::warn!(error = %e, "matrix warm-up sync failed; retrying in {backoff}s");
                 tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
@@ -418,6 +463,7 @@ pub async fn run(cfg: MatrixConfig, store: Store, pipeline: Arc<Pipeline>) {
         };
         match result {
             Ok(()) => backoff = 1,
+            Err(e) if e.downcast_ref::<TokenRejected>().is_some() => return,
             Err(e) => {
                 tracing::warn!(error = %e, "matrix sync failed; retrying in {backoff}s");
                 tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
@@ -714,7 +760,7 @@ mod tests {
             "/_matrix/client/v3/register",
             post(|axum::Json(body): axum::Json<Value>| async move {
                 use axum::response::IntoResponse;
-                assert_eq!(body["username"], "sieve_1_ab");
+                assert_eq!((body["username"].as_str(), body["password"].as_str()), (Some("sieve_1_ab"), Some("pw")));
                 match body["auth"]["type"].as_str() {
                     None => (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({
                         "session": "s1", "flows": [{"stages": ["m.login.registration_token"]}], "params": {}}))).into_response(),
@@ -730,9 +776,64 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::new();
-        let (user, token) = register_user(&http, &url, "regtok", "sieve_1_ab").await.unwrap();
+        let (user, token) = register_user(&http, &url, "regtok", "sieve_1_ab", "pw").await.unwrap();
         assert_eq!((user.as_str(), token.as_str()), ("@sieve_1_ab:hs", "at"));
-        let err = register_user(&http, &url, "wrong", "sieve_1_ab").await.unwrap_err().to_string();
+        let err = register_user(&http, &url, "wrong", "sieve_1_ab", "pw").await.unwrap_err().to_string();
         assert!(err.contains("bad token"), "{err}");
+    }
+
+    #[test]
+    fn matrix_password_is_derived_from_the_key_and_user() {
+        const K: &str = "0123456789abcdef0123456789abcdef";
+        let p = derive_password(K, "sieve_1_ab");
+        assert_eq!(p, derive_password(K, "sieve_1_ab"), "same input, same password (nothing to store)");
+        assert_eq!((p.len(), p.chars().all(|c| c.is_ascii_hexdigit())), (64, true));
+        assert_ne!(p, derive_password(K, "sieve_2_ab"));
+        assert_ne!(p, derive_password("fedcba9876543210fedcba9876543210", "sieve_1_ab"));
+    }
+
+    async fn serve_router(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn login_user_signs_in_with_the_password_on_one_device() {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().route(
+            "/_matrix/client/v3/login",
+            axum::routing::post(|axum::Json(b): axum::Json<Value>| async move {
+                let ok = b["type"] == "m.login.password"
+                    && b["identifier"]["type"] == "m.id.user"
+                    && b["identifier"]["user"] == "@sieve_1_ab:hs"
+                    && b["device_id"] == "SIEVE";
+                if ok && b["password"] == "pw" {
+                    axum::Json(serde_json::json!({"user_id": "@sieve_1_ab:hs", "access_token": "fresh", "device_id": "SIEVE"})).into_response()
+                } else {
+                    (axum::http::StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"errcode": "M_FORBIDDEN", "error": "Invalid password"})))
+                        .into_response()
+                }
+            }),
+        );
+        let url = serve_router(app).await;
+        let http = reqwest::Client::new();
+        assert_eq!(login_user(&http, &url, "@sieve_1_ab:hs", "pw").await.unwrap(), "fresh");
+        let err = login_user(&http, &url, "@sieve_1_ab:hs", "nope").await.unwrap_err().to_string();
+        assert!(err.contains("Invalid password"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rejected_access_token_is_reported_as_such() {
+        let app = axum::Router::new().route(
+            "/_matrix/client/v3/sync",
+            axum::routing::get(|| async {
+                (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"errcode": "M_UNKNOWN_TOKEN", "error": "gone"})))
+            }),
+        );
+        let url = serve_router(app).await;
+        let err = sync_once(&reqwest::Client::new(), &cfg(&url), None, 0, None).await.unwrap_err();
+        assert!(err.downcast_ref::<TokenRejected>().is_some(), "{err}");
     }
 }

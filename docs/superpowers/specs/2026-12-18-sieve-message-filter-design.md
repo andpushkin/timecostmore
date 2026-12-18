@@ -261,3 +261,20 @@ is a call that can be revisited):
 
 ### Non-goals
 Email verification, password reset, account deletion, admin UI, per-account AI keys, sending messages.
+
+## 10. Addendum (2026-12-18): settings in SQLite, hashes instead of secrets
+
+Request: "every settings should be stored in sqlite database. Use hashes. not passwords etc".
+
+- **Server settings live in the database** (kv key `server:settings`, JSON of the same structure as `sieve.toml`).
+  `sieve.toml` is an import format: `sieve serve <file>` imports it only into a database without settings;
+  `sieve config show|import|set|unset` manage them; changes apply on restart. Only the database path is outside it
+  (`SIEVE_DB`), since it can't be stored in itself.
+- **Nothing in the database can be used as a credential.** Passwords: Argon2id. Session and forwarder tokens: SHA-256.
+  Matrix: no password or access token is stored. The password is HMAC-SHA256(`SIEVE_SECRET_KEY`, username); the access
+  token is obtained by signing in (fixed device id `SIEVE`, so restarts don't pile up devices) and kept in memory;
+  a token the homeserver rejects triggers a new sign-in.
+- **Secrets sieve must present to others stay in the environment**, never in the database: the Anthropic key, the Google
+  client secret, the Matrix registration token, the bridge shared secret and `SIEVE_SECRET_KEY`. A hash can't be
+  sent to Anthropic or Google, so hashing them isn't an option.
+- Ruling: schema v2 was changed in place (the Matrix token column removed) because v2 was never released.

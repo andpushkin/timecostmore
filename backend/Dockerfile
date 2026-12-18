@@ -45,4 +45,8 @@ COPY --from=build /sieve /usr/local/bin/sieve
 COPY --from=web /web /srv/web
 WORKDIR /data
 EXPOSE 8787
-ENTRYPOINT ["/usr/local/bin/sieve", "/config/sieve.toml"]
+# Settings live in this database. /config/sieve.toml, if mounted, is imported only into a database without settings;
+# afterwards: docker compose exec sieve sieve config set|show|import …
+ENV SIEVE_DB=/data/sieve.db
+ENTRYPOINT ["/usr/local/bin/sieve"]
+CMD ["serve", "/config/sieve.toml"]

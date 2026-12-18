@@ -12,17 +12,87 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
+const USAGE: &str = "usage:
+  sieve [serve] [sieve.toml]          run the server; the file is imported only into a database without settings
+  sieve config show                   print the settings stored in the database (TOML)
+  sieve config import <sieve.toml>    replace all settings with the file's
+  sieve config set <key> <value>      change one setting, e.g. `ai.model claude-haiku-5-5`, `auth.registration false`
+  sieve config unset <key>            put one setting back to its default
+The database is $SIEVE_DB (default ./sieve.db). Secrets come from the environment only.";
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let db_path = std::env::var("SIEVE_DB").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "sieve.db".into());
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["config", rest @ ..] => config_command(&Db::open(&db_path)?, rest),
+        ["serve"] | [] => serve(&db_path, None),
+        ["serve", file] | [file] if file.ends_with(".toml") => serve(&db_path, Some(file)),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn config_command(db: &Db, args: &[&str]) -> anyhow::Result<()> {
+    let current = || -> anyhow::Result<Config> { Ok(Config::load_from(db)?.unwrap_or(Config::parse("")?)) };
+    match args {
+        ["show"] => print!("{}", current()?.to_toml()?),
+        ["import", file] => {
+            Config::load(file)?.save_to(db)?;
+            eprintln!("imported {file}; restart sieve to apply");
+        }
+        ["set", key, value] => {
+            current()?.with_setting(key, value)?.save_to(db)?;
+            eprintln!("{key} set; restart sieve to apply");
+        }
+        ["unset", key] => {
+            current()?.without_setting(key)?.save_to(db)?;
+            eprintln!("{key} reset to its default; restart sieve to apply");
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+    Ok(())
+}
+
+/// The settings to run with: the database's; on first start, the import file's (saved to the database).
+fn settings(db: &Db, import: Option<&str>) -> anyhow::Result<Config> {
+    let file = import.filter(|f| std::path::Path::new(f).is_file());
+    match (Config::load_from(db)?, file) {
+        (Some(stored), Some(f)) => {
+            if Config::load(f).ok().as_ref() != Some(&stored) {
+                tracing::warn!(file = f, "settings come from the database; this file is ignored (see `sieve config show`, `sieve config import`)");
+            }
+            Ok(stored)
+        }
+        (Some(stored), None) => Ok(stored),
+        (None, Some(f)) => {
+            let c = Config::load(f)?;
+            c.save_to(db)?;
+            tracing::info!(file = f, "imported settings into the database");
+            Ok(c)
+        }
+        (None, None) => {
+            tracing::warn!("no settings yet; running with defaults (see `sieve config`)");
+            Config::parse("")
+        }
+    }
+}
+
 // Few accounts, low traffic: a single-threaded runtime keeps RSS and thread count minimal.
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
+async fn serve(db_path: &str, import: Option<&str>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
-    let path = std::env::args().nth(1).unwrap_or_else(|| "sieve.toml".into());
-    let cfg = Config::load(&path)?;
+    let db = Db::open(db_path)?;
+    let cfg = settings(&db, import)?;
     let secrets = cfg.secrets(|k| std::env::var(k).ok())?;
-    let db = Db::open(&cfg.db_path)?;
 
     let classifier: Arc<dyn Classifier> = match secrets.anthropic_api_key {
         Some(key) => {
@@ -44,9 +114,9 @@ async fn main() -> anyhow::Result<()> {
         _ => None,
     };
     let auth = Arc::new(AuthService::new(cfg.auth.registration, cfg.public_url.clone(), google));
-    let hub = match (&cfg.matrix, secrets.matrix_registration_token) {
-        (Some(m), Some(token)) => {
-            let hub = Arc::new(Hub::new(db.clone(), pipeline.clone(), m.homeserver.clone(), token, cfg.matrix_prefixes()));
+    let hub = match (&cfg.matrix, secrets.matrix_registration_token, secrets.secret_key) {
+        (Some(m), Some(token), Some(key)) => {
+            let hub = Arc::new(Hub::new(db.clone(), pipeline.clone(), m.homeserver.clone(), token, key, cfg.matrix_prefixes()));
             let n = hub.start_all()?;
             tracing::info!(homeserver = %m.homeserver, accounts = n, "matrix hub enabled");
             Some(hub)

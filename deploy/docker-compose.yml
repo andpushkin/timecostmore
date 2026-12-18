@@ -2,6 +2,7 @@
 # Secrets live in deploy/.env (never commit it):
 #   SERVER_NAME=example.com                          Matrix server name (only used inside this hub)
 #   SIEVE_MATRIX_REGISTRATION_TOKEN=<random>         lets sieve create one Matrix user per account
+#   SIEVE_SECRET_KEY=<random, 32+ chars>             Matrix passwords are derived from it (none are stored); keep it
 #   SIEVE_BRIDGE_SECRET=<random, 16+ chars>          = provisioning.shared_secret in every bridge's config.yaml
 #   ANTHROPIC_API_KEY=...                            optional: without it `ai` senders are shown unfiltered
 #   SIEVE_GOOGLE_CLIENT_SECRET=...                   only with [auth.google] in sieve.toml
@@ -45,7 +46,7 @@ services:
     depends_on: [tuwunel, mautrix-whatsapp, mautrix-telegram]
     env_file: .env
     volumes:
-      - ./sieve.toml:/config/sieve.toml:ro
+      - ./sieve.toml:/config/sieve.toml:ro   # imported into the database on first start only
       - sieve:/data
     ports:
       - "127.0.0.1:8787:8787"   # put Caddy/nginx with TLS in front for the phone and the web app

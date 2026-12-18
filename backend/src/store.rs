@@ -30,8 +30,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     google_sub TEXT UNIQUE,
     name TEXT,
     created_at INTEGER NOT NULL,
+    -- No Matrix password or access token is stored: the password is derived from SIEVE_SECRET_KEY,
+    -- the access token lives in memory only.
     matrix_user_id TEXT,
-    matrix_access_token TEXT,
     matrix_created_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -202,6 +203,19 @@ impl Db {
     /// A handle that only sees `account`'s data.
     pub fn account(&self, account: i64) -> Store {
         Store { db: self.clone(), account }
+    }
+
+    /// A server-wide value (not tied to an account), e.g. the server settings.
+    pub fn server_value(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.lock().query_row("SELECT value FROM kv WHERE key = ?1", [format!("server:{key}")], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_server_value(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.lock().execute(
+            "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (format!("server:{key}"), value),
+        )?;
+        Ok(())
     }
 
     /// Deletes hidden messages (of every account) received before `cutoff_ms`. Shown messages are kept.

@@ -12,10 +12,12 @@ fn sigterm_exits_cleanly_with_open_sse_stream() {
     std::fs::create_dir_all(&dir).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let cfg = dir.join("sieve.toml");
-    std::fs::write(&cfg, format!("listen = \"127.0.0.1:{port}\"\ndb_path = \"{}\"\n", dir.join("t.db").display())).unwrap();
+    std::fs::write(&cfg, format!("listen = \"127.0.0.1:{port}\"\n")).unwrap();
+    let _ = std::fs::remove_file(dir.join("t.db"));
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_sieve"))
         .arg(&cfg)
+        .env("SIEVE_DB", dir.join("t.db"))
         .env_remove("ANTHROPIC_API_KEY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
