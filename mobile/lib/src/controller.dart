@@ -21,8 +21,14 @@ class InboxController extends ChangeNotifier {
   List<StoredMessage> inbox = const [];
   List<StoredMessage> hidden = const [];
   List<Sender> senders = const [];
+  List<Chat> chats = const [];
   List<Rule> rules = const [];
+  List<Network> networks = const [];
+  Account? account;
   Settings? settings;
+
+  /// Why networks couldn't be loaded (the inbox still works without them).
+  String? networksError;
   String? error;
   bool unauthorized = false;
   bool live = false;
@@ -41,7 +47,7 @@ class InboxController extends ChangeNotifier {
       unauthorized = false;
       return r;
     } on UnauthorizedException {
-      error = 'The server rejected the API token. Check it in Settings.';
+      error = 'Your session has ended. Please sign in again.';
       unauthorized = true;
     } on ApiException catch (e) {
       error = 'Server error: ${e.message}';
@@ -61,15 +67,79 @@ class InboxController extends ChangeNotifier {
         api.senders(),
         api.rules(),
         api.settings(),
+        api.chats(),
+        api.me(),
       ]);
       inbox = r[0] as List<StoredMessage>;
       hidden = r[1] as List<StoredMessage>;
       senders = r[2] as List<Sender>;
       rules = r[3] as List<Rule>;
       settings = r[4] as Settings;
+      chats = r[5] as List<Chat>;
+      account = r[6] as Account;
     });
+    if (!unauthorized) await loadNetworks();
     loading = false;
     _notify();
+  }
+
+  /// Networks come from the bridges, which may be slow or down: failures don't touch [error].
+  Future<void> loadNetworks() async {
+    try {
+      networks = await api.networks();
+      networksError = null;
+    } on UnauthorizedException {
+      unauthorized = true;
+    } on ApiException catch (e) {
+      networksError = e.message;
+    } catch (e) {
+      networksError = 'Could not reach the server ($e)';
+    }
+    _notify();
+  }
+
+  /// Whether any network (WhatsApp, Telegram, …) is connected.
+  bool get anyConnected => networks.any((n) => n.connected);
+
+  /// Disconnects one connected account of [network].
+  Future<void> disconnect(Network network, String loginId) async {
+    await _guard(() => api.logoutNetwork(network.network, loginId));
+    await loadNetworks();
+  }
+
+  /// The explicit rule for this chat, or null when the default policy applies.
+  Policy? policyForChat(Chat c) {
+    for (final r in rules) {
+      if (r.scope == Scope.chat && r.network == c.network && r.key == c.chatId) return r.policy;
+    }
+    return null;
+  }
+
+  /// Sets (or with null, removes) the chat's rule. Sender rules still win over chat rules.
+  Future<void> setChatPolicy(Chat c, Policy? policy) async {
+    await _guard(() async {
+      if (policy == null) {
+        await api.deleteRule(Scope.chat, c.network, c.chatId);
+      } else {
+        await api.putRule(Rule(scope: Scope.chat, network: c.network, key: c.chatId, policy: policy, label: c.label));
+      }
+      rules = await api.rules();
+    });
+    _notify();
+  }
+
+  /// A new forwarder token for POST /v1/ingest (the previous one stops working). Null on failure.
+  Future<String?> newForwarderToken() async {
+    final t = await _guard(api.rotateIngestToken);
+    _notify();
+    return t;
+  }
+
+  /// Ends this session on the server (best effort: the app forgets the token either way).
+  Future<void> signOut() async {
+    try {
+      await api.logout();
+    } catch (_) {}
   }
 
   /// Loads the next page of older messages for [view].

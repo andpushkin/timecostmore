@@ -1,13 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../controller.dart';
 import '../models.dart';
+import 'accounts_screen.dart';
 import 'message_tile.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.controller, required this.onSignOut, this.demo = false});
 
   static const instructionsKey = Key('ai-instructions');
+  static const forwarderKey = Key('forwarder-token');
 
   final InboxController controller;
   final VoidCallback onSignOut;
@@ -20,7 +23,33 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  static const _accountsTab = 3;
+
   int _tab = 0;
+
+  /// Once the user picks a tab, we stop steering them to Accounts.
+  bool _chose = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_steer);
+    _steer();
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_steer);
+    super.dispose();
+  }
+
+  /// A new account has nothing connected yet: open on Accounts so connecting is the first thing they see.
+  void _steer() {
+    final c = widget.controller;
+    if (_chose || _tab == _accountsTab || c.networks.isEmpty || c.anyConnected) return;
+    _chose = true;
+    if (mounted) setState(() => _tab = _accountsTab);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -53,7 +82,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 dense: true,
                 title: Text(c.error!),
                 trailing: c.unauthorized
-                    ? TextButton(onPressed: widget.onSignOut, child: const Text('Fix'))
+                    ? TextButton(onPressed: widget.onSignOut, child: const Text('Sign in'))
                     : IconButton(icon: const Icon(Icons.refresh), onPressed: c.refresh),
               ),
             ),
@@ -61,12 +90,16 @@ class _HomeScreenState extends State<HomeScreen> {
             0 => _MessageList(controller: c, view: Folder.inbox),
             1 => _MessageList(controller: c, view: Folder.hidden),
             2 => _ContactsTab(controller: c),
+            _accountsTab => AccountsView(controller: c),
             _ => _SettingsTab(controller: c, onSignOut: widget.onSignOut),
           }),
         ]),
         bottomNavigationBar: NavigationBar(
           selectedIndex: _tab,
-          onDestinationSelected: (i) => setState(() => _tab = i),
+          onDestinationSelected: (i) => setState(() {
+            _chose = true;
+            _tab = i;
+          }),
           destinations: [
             const NavigationDestination(icon: Icon(Icons.inbox), label: 'Inbox'),
             NavigationDestination(
@@ -78,6 +111,10 @@ class _HomeScreenState extends State<HomeScreen> {
               label: 'Hidden',
             ),
             const NavigationDestination(icon: Icon(Icons.people), label: 'Contacts'),
+            NavigationDestination(
+              icon: Badge(isLabelVisible: c.networks.isNotEmpty && !c.anyConnected, child: const Icon(Icons.link)),
+              label: 'Accounts',
+            ),
             const NavigationDestination(icon: Icon(Icons.settings), label: 'Settings'),
           ],
         ),
@@ -120,50 +157,122 @@ class _MessageList extends StatelessWidget {
   }
 }
 
-class _ContactsTab extends StatelessWidget {
+class _ContactsTab extends StatefulWidget {
   const _ContactsTab({required this.controller});
 
   final InboxController controller;
 
   @override
+  State<_ContactsTab> createState() => _ContactsTabState();
+}
+
+class _ContactsTabState extends State<_ContactsTab> {
+  bool _chats = false;
+
+  @override
   Widget build(BuildContext context) {
-    final senders = controller.senders;
-    final defaultName = controller.settings?.defaultPolicy.name.toUpperCase() ?? 'default';
-    if (senders.isEmpty) return const Center(child: Text('Contacts appear here after their first message'));
-    return ListView.builder(
-      itemCount: senders.length,
-      itemBuilder: (context, i) {
-        final s = senders[i];
-        final current = controller.policyFor(s);
-        return Card(
+    final c = widget.controller;
+    final defaultName = c.settings?.defaultPolicy.name.toUpperCase() ?? 'default';
+    final theme = Theme.of(context);
+    Widget card({required Key key, required String title, required String subtitle, required Policy? current,
+            required ValueChanged<Policy?> onChanged}) =>
+        Card(
+          key: key,
           margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           child: Padding(
             padding: const EdgeInsets.all(12),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(s.label, style: Theme.of(context).textTheme.titleMedium),
-              Text('${s.network} · ${s.messageCount} messages · ${s.blockedCount} blocked',
-                  style: Theme.of(context).textTheme.bodySmall),
+              Text(title, style: theme.textTheme.titleMedium),
+              Text(subtitle, style: theme.textTheme.bodySmall),
               const SizedBox(height: 8),
-              SegmentedButton<int>(
-                showSelectedIcon: false,
-                segments: [
-                  ButtonSegment(value: -1, label: Text('Default', semanticsLabel: 'Default ($defaultName)')),
-                  const ButtonSegment(value: 0, label: Text('Allow')),
-                  const ButtonSegment(value: 1, label: Text('AI')),
-                  const ButtonSegment(value: 2, label: Text('Block')),
-                ],
-                selected: {current == null ? -1 : current.index},
-                onSelectionChanged: (sel) {
-                  final v = sel.single;
-                  controller.setSenderPolicy(s, v < 0 ? null : Policy.values[v]);
-                },
-              ),
+              PolicyPicker(current: current, defaultName: defaultName, onChanged: onChanged),
             ]),
           ),
         );
-      },
-    );
+
+    final Widget list;
+    if (_chats) {
+      list = c.chats.isEmpty
+          ? const Center(child: Text('Chats and channels appear here after their first message'))
+          : ListView.builder(
+              itemCount: c.chats.length,
+              itemBuilder: (context, i) {
+                final chat = c.chats[i];
+                return card(
+                  key: Key('chat-${chat.chatId}'),
+                  title: chat.label,
+                  subtitle: '${chat.network} · ${chat.messageCount} messages',
+                  current: c.policyForChat(chat),
+                  onChanged: (p) => c.setChatPolicy(chat, p),
+                );
+              },
+            );
+    } else {
+      list = c.senders.isEmpty
+          ? const Center(child: Text('Contacts appear here after their first message'))
+          : ListView.builder(
+              itemCount: c.senders.length,
+              itemBuilder: (context, i) {
+                final s = c.senders[i];
+                return card(
+                  key: Key('sender-${s.network}-${s.senderId}'),
+                  title: s.label,
+                  subtitle: '${s.network} · ${s.messageCount} messages · ${s.blockedCount} blocked',
+                  current: c.policyFor(s),
+                  onChanged: (p) => c.setSenderPolicy(s, p),
+                );
+              },
+            );
+    }
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+        child: SegmentedButton<bool>(
+          segments: const [
+            ButtonSegment(value: false, label: Text('People'), icon: Icon(Icons.person)),
+            ButtonSegment(value: true, label: Text('Chats'), icon: Icon(Icons.forum)),
+          ],
+          selected: {_chats},
+          onSelectionChanged: (s) => setState(() => _chats = s.single),
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Text(
+          _chats
+              ? 'A rule for a chat covers everyone in it. A rule for a person wins over the chat rule.'
+              : 'Allow: always show. AI: let the AI decide. Block: never show.',
+          style: theme.textTheme.bodySmall,
+        ),
+      ),
+      Expanded(child: list),
+    ]);
   }
+}
+
+/// Default / Allow / AI / Block for one sender or chat.
+class PolicyPicker extends StatelessWidget {
+  const PolicyPicker({super.key, required this.current, required this.defaultName, required this.onChanged});
+
+  final Policy? current;
+  final String defaultName;
+  final ValueChanged<Policy?> onChanged;
+
+  @override
+  Widget build(BuildContext context) => SegmentedButton<int>(
+        showSelectedIcon: false,
+        segments: [
+          ButtonSegment(value: -1, label: Text('Default', semanticsLabel: 'Default ($defaultName)')),
+          const ButtonSegment(value: 0, label: Text('Allow')),
+          const ButtonSegment(value: 1, label: Text('AI')),
+          const ButtonSegment(value: 2, label: Text('Block')),
+        ],
+        selected: {current == null ? -1 : current!.index},
+        onSelectionChanged: (sel) {
+          final v = sel.single;
+          onChanged(v < 0 ? null : Policy.values[v]);
+        },
+      );
 }
 
 class _SettingsTab extends StatefulWidget {
@@ -186,12 +295,44 @@ class _SettingsTabState extends State<_SettingsTab> {
     super.dispose();
   }
 
+  Future<void> _forwarderToken(BuildContext context) async {
+    final token = await widget.controller.newForwarderToken();
+    if (token == null || !context.mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Forwarder token'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Send it as "Authorization: Bearer <token>". It is shown only once.'),
+          const SizedBox(height: 12),
+          SelectableText(token, style: const TextStyle(fontFamily: 'monospace')),
+        ]),
+        actions: [
+          TextButton(
+            onPressed: () => Clipboard.setData(ClipboardData(text: token)),
+            child: const Text('Copy'),
+          ),
+          FilledButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
+    final account = c.account;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (account != null)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.account_circle, size: 40),
+            title: Text(account.email ?? account.name ?? 'Account ${account.id}'),
+            subtitle: Text(account.google ? 'Signed in with Google' : 'Signed in with email'),
+          ),
+        const SizedBox(height: 8),
         Text('Unknown senders', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
         DropdownButtonFormField<Policy>(
@@ -229,7 +370,17 @@ class _SettingsTabState extends State<_SettingsTab> {
         ),
         const Divider(height: 48),
         ListTile(
+          key: HomeScreen.forwarderKey,
           contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.key),
+          title: const Text('New forwarder token'),
+          subtitle: const Text('Lets another app send messages to Sieve (POST /v1/ingest). '
+              'Creating a new token stops the previous one.'),
+          onTap: () => _forwarderToken(context),
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.dns),
           title: const Text('Server'),
           subtitle: Text(c.api.base.toString()),
           trailing: TextButton(onPressed: widget.onSignOut, child: const Text('Sign out')),

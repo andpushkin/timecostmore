@@ -38,7 +38,7 @@ void main() {
   test('refresh surfaces auth errors as a message', () async {
     backend.status = 401;
     await c.refresh();
-    expect(c.error, contains('token'));
+    expect(c.error, contains('sign in'));
     expect(c.unauthorized, isTrue);
   });
 

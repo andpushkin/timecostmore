@@ -58,7 +58,8 @@ const _contacts = [_mom, _uncle, _alex, _pizza, _kate, _dhl, _crypto, _sam];
 /// In-app stand-in for the sieve backend, so the app can be tried without a server.
 /// Applies the same allow / ai / block rules as the real backend to simulated live messages.
 class DemoBackend {
-  DemoBackend({this.liveInterval = const Duration(seconds: 12), int? seed}) : _rng = Random(seed) {
+  DemoBackend({this.liveInterval = const Duration(seconds: 12), this.stepDelay = const Duration(seconds: 2), int? seed})
+      : _rng = Random(seed) {
     final now = DateTime.now().millisecondsSinceEpoch;
     for (var i = 0; i < _history.length; i++) {
       final s = _history[i];
@@ -69,7 +70,18 @@ class DemoBackend {
   static const url = 'https://demo.sieve.local';
 
   final Duration liveInterval;
+
+  /// How long a simulated "scan the QR code" / "enter the code on your phone" step takes.
+  final Duration stepDelay;
   final Random _rng;
+
+  /// Connected demo accounts per network; Signal starts connected so the inbox has a source.
+  final _logins = <String, List<String>>{'whatsapp': [], 'telegram': [], 'signal': ['demo-signal']};
+  static const _networkNames = {'whatsapp': 'WhatsApp', 'telegram': 'Telegram', 'signal': 'Signal'};
+
+  /// Login processes in progress: process id → steps still to come (the first is the current one).
+  final _processes = <String, List<Map<String, dynamic>>>{};
+  int _nextProcess = 1;
   int _nextId = 1;
   final _messages = <Map<String, dynamic>>[];
   final _rules = <Map<String, dynamic>>[];
@@ -137,11 +149,105 @@ class DemoBackend {
           }
       ]..sort((a, b) => (b['last_seen'] as int).compareTo(a['last_seen'] as int));
 
+  List<Map<String, dynamic>> _chats() {
+    final seen = <String>{};
+    return [
+      for (final c in _contacts)
+        if (seen.add(c.chatId))
+          {
+            'network': c.network,
+            'chat_id': c.chatId,
+            'name': c.chatName,
+            'last_seen': _messages.where((m) => m['chat_id'] == c.chatId).fold<int>(0, (a, m) => max(a, m['sent_at'] as int)),
+            'message_count': _messages.where((m) => m['chat_id'] == c.chatId && m['verdict'] == 'shown').length,
+          }
+    ]..sort((a, b) => (b['last_seen'] as int).compareTo(a['last_seen'] as int));
+  }
+
+  static Map<String, dynamic> _field(String id, String type, String name, String description) =>
+      {'id': id, 'type': type, 'name': name, 'description': description};
+
+  static Map<String, dynamic> _input(String stepId, String instructions, Map<String, dynamic> field) =>
+      {'type': 'user_input', 'step_id': stepId, 'instructions': instructions, 'user_input': {'fields': [field]}};
+
+  static Map<String, dynamic> _display(String stepId, String type, String data, String instructions) =>
+      {'type': 'display_and_wait', 'step_id': stepId, 'instructions': instructions, 'display_and_wait': {'type': type, 'data': data}};
+
+  static Map<String, dynamic> _complete(String network) =>
+      {'type': 'complete', 'step_id': '$network.complete', 'complete': {'user_login_id': '$network-demo'}};
+
+  static const _flows = {
+    'whatsapp': [
+      {'id': 'qr', 'name': 'QR code', 'description': 'Scan a QR code with WhatsApp on your phone'},
+      {'id': 'phone', 'name': 'Pairing code', 'description': 'Enter your phone number, then type a code into WhatsApp'},
+    ],
+    'telegram': [
+      {'id': 'phone', 'name': 'Phone number', 'description': 'Sign in with your phone number and a login code'},
+      {'id': 'qr', 'name': 'QR code', 'description': 'Scan a QR code with Telegram on your phone'},
+    ],
+  };
+
+  List<Map<String, dynamic>> _script(String network, String flow) {
+    const scanWa = 'Open WhatsApp → Settings → Linked devices → Link a device, and scan this code.';
+    const scanTg = 'Open Telegram → Settings → Devices → Link Desktop Device, and scan this code.';
+    return switch ((network, flow)) {
+      ('whatsapp', 'qr') => [
+          _display('wa.qr', 'qr', 'https://wa.me/demo-qr-1', scanWa),
+          _display('wa.qr', 'qr', 'https://wa.me/demo-qr-2', scanWa),
+          _complete(network),
+        ],
+      ('whatsapp', 'phone') => [
+          _input('wa.phone', 'Enter the phone number of your WhatsApp account.',
+              _field('phone_number', 'phone_number', 'Phone number', 'With country code, e.g. +44 7700 900123')),
+          _display('wa.code', 'code', 'K7QF-2M9X',
+              'In WhatsApp: Settings → Linked devices → Link a device → Link with phone number instead, and enter this code.'),
+          _complete(network),
+        ],
+      ('telegram', 'phone') => [
+          _input('fi.mau.telegram.login.phone_number', 'Enter the phone number of your Telegram account.',
+              _field('fi.mau.telegram.login.phone_number', 'phone_number', 'Phone number', 'With country code')),
+          _input('fi.mau.telegram.login.code', 'Telegram sent you a login code (in the Telegram app or by SMS).',
+              _field('fi.mau.telegram.login.code', '2fa_code', 'Login code', '5 digits')),
+          _complete(network),
+        ],
+      ('telegram', 'qr') => [_display('tg.qr', 'qr', 'tg://login?token=demo', scanTg), _complete(network)],
+      _ => const [],
+    };
+  }
+
+  /// Advances process [id]; returns the new current step as the server would.
+  Future<http.StreamedResponse> _advance(String network, String id, {required bool wait}) async {
+    final steps = _processes[id];
+    if (steps == null || steps.length < 2) return _json(404, {'error': 'Login not found'});
+    if (wait) await Future<void>.delayed(stepDelay);
+    steps.removeAt(0);
+    final step = steps.first;
+    if (step['type'] == 'complete') {
+      _processes.remove(id);
+      final logins = _logins[network]!;
+      if (!logins.contains('$network-demo')) logins.add('$network-demo');
+    }
+    return _json(200, {'login_id': id, ...step});
+  }
+
   late final MockClient client = MockClient.streaming((req, body) async {
     final text = await body.bytesToString();
     final path = req.url.path;
     final q = req.url.queryParameters;
     switch ('${req.method} $path') {
+      case 'GET /v1/me':
+        return _json(200, {'id': 1, 'email': 'demo@sieve.app', 'name': 'Demo', 'has_password': true, 'google': false});
+      case 'POST /v1/auth/logout':
+        return _empty(204);
+      case 'POST /v1/ingest-token':
+        return _json(200, {'token': 'demo-forwarder-token-${_rng.nextInt(1 << 30)}'});
+      case 'GET /v1/chats':
+        return _json(200, _chats());
+      case 'GET /v1/networks':
+        return _json(200, [
+          for (final e in _logins.entries)
+            {'network': e.key, 'name': _networkNames[e.key], 'available': true, 'logins': List<String>.of(e.value)}
+        ]);
       case 'GET /v1/messages':
         final verdict = q['view'] == 'hidden' ? 'hidden' : 'shown';
         final before = int.tryParse(q['before'] ?? '');
@@ -174,6 +280,41 @@ class DemoBackend {
         return _empty(204);
       case 'GET /v1/stream':
         return http.StreamedResponse(_sse(), 200, headers: {'content-type': 'text/event-stream'});
+    }
+    final net = RegExp(r'^/v1/networks/([^/]+)/(.+)$').firstMatch(path);
+    if (net != null) {
+      final network = Uri.decodeComponent(net.group(1)!);
+      final rest = net.group(2)!.split('/').map(Uri.decodeComponent).toList();
+      if (!_logins.containsKey(network)) return _json(404, {'error': 'Unknown network'});
+      if (req.method == 'GET' && rest.join('/') == 'flows') return _json(200, {'flows': _flows[network] ?? const []});
+      if (req.method == 'POST' && rest.length == 3 && rest[0] == 'login' && rest[1] == 'start') {
+        final steps = _script(network, rest[2]);
+        if (steps.isEmpty) return _json(400, {'error': 'This sign-in method is not available in the demo'});
+        final id = 'demo-${_nextProcess++}';
+        _processes[id] = steps;
+        return _json(200, {'login_id': id, ...steps.first});
+      }
+      if (req.method == 'POST' && rest.length == 3 && rest[0] == 'login' && rest[2] == 'cancel') {
+        _processes.remove(rest[1]);
+        return _json(200, {});
+      }
+      if (req.method == 'POST' && rest.length == 4 && rest[0] == 'login') {
+        final kind = rest[3];
+        if (kind == 'cancel') {
+          _processes.remove(rest[1]);
+          return _json(200, {});
+        }
+        if (kind == 'user_input') {
+          final values = text.isEmpty ? const {} : jsonDecode(text) as Map<String, dynamic>;
+          if (values.values.any((v) => '$v'.trim().isEmpty)) return _json(400, {'error': 'Please fill in the field'});
+        }
+        return _advance(network, rest[1], wait: kind == 'display_and_wait');
+      }
+      if (req.method == 'DELETE' && rest.length == 2 && rest[0] == 'logins') {
+        final removed = _logins[network]!.remove(rest[1]);
+        return _empty(removed ? 204 : 404);
+      }
+      return _empty(404);
     }
     final show = RegExp(r'^/v1/messages/(\d+)/show$').firstMatch(path);
     if (req.method == 'POST' && show != null) {

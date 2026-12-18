@@ -30,6 +30,15 @@ class FakeBackend {
   Map<String, dynamic> settings = {'default_policy': 'ai', 'ai_instructions': ''};
   String sseBody = '';
   int status = 200;
+  final chats = <Map<String, dynamic>>[
+    {'network': 'whatsapp', 'chat_id': '!room:hs', 'name': 'Family', 'last_seen': 5, 'message_count': 3},
+    {'network': 'telegram', 'chat_id': '!news:hs', 'name': null, 'last_seen': 4, 'message_count': 0},
+  ];
+  final networks = <Map<String, dynamic>>[
+    {'network': 'whatsapp', 'name': 'WhatsApp', 'available': true, 'logins': <String>[]},
+    {'network': 'telegram', 'name': 'Telegram', 'available': true, 'logins': ['777']},
+  ];
+  bool loggedOut = false;
 
   MockClient get client => MockClient.streaming((req, bodyStream) async {
         final body = await bodyStream.bytesToString();
@@ -40,6 +49,57 @@ class FakeBackend {
         if (status != 200) return _json(status, {'error': 'nope'});
         final path = req.url.path;
         switch ('${req.method} $path') {
+          case 'GET /v1/auth/providers':
+            return _json(200, {'password': true, 'registration': true, 'google': true});
+          case 'POST /v1/auth/login':
+            final b = jsonDecode(body) as Map<String, dynamic>;
+            if (b['password'] != 'password-123') return _json(401, {'error': 'Wrong email or password'});
+            return _json(200, {'token': 'sess-1', 'account': _account(b['email'] as String)});
+          case 'POST /v1/auth/register':
+            final b = jsonDecode(body) as Map<String, dynamic>;
+            if (b['email'] == 'taken@x.io') return _json(409, {'error': 'An account with this email already exists'});
+            return _json(201, {'token': 'sess-new', 'account': _account(b['email'] as String)});
+          case 'POST /v1/auth/exchange':
+            final b = jsonDecode(body) as Map<String, dynamic>;
+            if (b['code'] != 'good') return _json(401, {'error': 'Sign-in link expired; try again'});
+            return _json(200, {'token': 'sess-g', 'account': _account('g@gmail.com')});
+          case 'POST /v1/auth/logout':
+            loggedOut = true;
+            return http.StreamedResponse(const Stream.empty(), 204);
+          case 'GET /v1/me':
+            return _json(200, _account('ann@x.io'));
+          case 'POST /v1/ingest-token':
+            return _json(200, {'token': 'fwd-123'});
+          case 'GET /v1/chats':
+            return _json(200, chats);
+          case 'GET /v1/networks':
+            return _json(200, networks);
+          case 'GET /v1/networks/whatsapp/flows':
+            return _json(200, {
+              'flows': [
+                {'id': 'qr', 'name': 'QR code', 'description': 'Scan with WhatsApp on your phone'},
+                {'id': 'phone', 'name': 'Pairing code', 'description': 'Enter a code on your phone'},
+              ]
+            });
+          case 'POST /v1/networks/whatsapp/login/start/qr':
+            return _json(200, {
+              'login_id': 'p1',
+              'type': 'display_and_wait',
+              'step_id': 'fi.mau.whatsapp.login.qr',
+              'instructions': 'Scan the QR code',
+              'display_and_wait': {'type': 'qr', 'data': 'QR-1'},
+            });
+          case 'POST /v1/networks/whatsapp/login/p1/fi.mau.whatsapp.login.qr/display_and_wait':
+            return _json(200, {
+              'login_id': 'p1',
+              'type': 'complete',
+              'step_id': 'fi.mau.whatsapp.login.complete',
+              'complete': {'user_login_id': '4915'},
+            });
+          case 'POST /v1/networks/whatsapp/login/p1/cancel':
+            return _json(200, {});
+          case 'DELETE /v1/networks/telegram/logins/777':
+            return http.StreamedResponse(const Stream.empty(), 204);
           case 'GET /v1/messages':
             return _json(200, req.url.queryParameters['view'] == 'hidden' ? hidden : inbox);
           case 'GET /v1/senders':
@@ -78,6 +138,9 @@ class FakeBackend {
         }
         return http.StreamedResponse(const Stream.empty(), 404);
       });
+
+  static Map<String, dynamic> _account(String email) =>
+      {'id': 1, 'email': email, 'name': 'Ann', 'has_password': true, 'google': false};
 
   static http.StreamedResponse _json(int status, Object body) =>
       http.StreamedResponse(Stream.value(utf8.encode(jsonEncode(body))), status,

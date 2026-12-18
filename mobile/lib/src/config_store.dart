@@ -3,10 +3,14 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 class ServerConfig {
   const ServerConfig({required this.url, required this.token});
   final String url;
+
+  /// Session token; empty when signed out (the URL is kept for the next sign-in).
   final String token;
+
+  bool get signedIn => token.isNotEmpty;
 }
 
-/// Where the server URL and API token are kept between launches.
+/// Where the server URL and session token are kept between launches.
 abstract class ConfigStore {
   Future<ServerConfig?> load();
   Future<void> save(ServerConfig c);
@@ -19,14 +23,13 @@ class SecureConfigStore implements ConfigStore {
 
   final FlutterSecureStorage _s;
   static const _url = 'server_url';
-  static const _token = 'api_token';
+  static const _token = 'session_token';
 
   @override
   Future<ServerConfig?> load() async {
     final url = await _s.read(key: _url);
-    final token = await _s.read(key: _token);
-    if (url == null || token == null) return null;
-    return ServerConfig(url: url, token: token);
+    if (url == null) return null;
+    return ServerConfig(url: url, token: await _s.read(key: _token) ?? '');
   }
 
   @override
@@ -35,9 +38,9 @@ class SecureConfigStore implements ConfigStore {
     await _s.write(key: _token, value: c.token);
   }
 
+  /// Signs out: forgets the session, keeps the server URL.
   @override
   Future<void> clear() async {
-    await _s.delete(key: _url);
     await _s.delete(key: _token);
   }
 }

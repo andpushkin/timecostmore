@@ -4,9 +4,10 @@ import '../api.dart';
 import '../config_store.dart';
 import '../controller.dart';
 import '../demo.dart';
+import '../models.dart';
 import '../platform.dart';
 import 'home_screen.dart';
-import 'setup_screen.dart';
+import 'signin_screen.dart';
 
 class SieveApp extends StatefulWidget {
   const SieveApp({super.key, required this.store});
@@ -22,14 +23,45 @@ class _SieveAppState extends State<SieveApp> {
   ServerConfig? _config;
   InboxController? _controller;
   DemoBackend? _demo;
+  String? _signInError;
 
   @override
   void initState() {
     super.initState();
-    widget.store.load().then((c) => setState(() {
-          _loading = false;
-          _connect(c);
-        }));
+    _start();
+  }
+
+  Future<void> _start() async {
+    var config = await widget.store.load();
+    // Web: Google sign-in comes back to this page with a one-time code (or an error) in the address.
+    final pending = pendingAuthResult();
+    if (pending != null) {
+      if (pending.code != null) {
+        final url = defaultServerUrl() ?? config?.url;
+        final api = url == null ? null : SieveApi(url, '');
+        try {
+          if (api == null) throw const SignInError('No server to finish signing in with');
+          final session = await api.exchangeCode(pending.code!);
+          config = ServerConfig(url: url!, token: session.token);
+          await widget.store.save(config);
+        } on ApiException catch (e) {
+          _signInError = e.message;
+        } on SignInError catch (e) {
+          _signInError = e.message;
+        } catch (e) {
+          _signInError = 'Could not reach the server ($e)';
+        } finally {
+          api?.close();
+        }
+      } else {
+        _signInError = pending.error ?? 'Google sign-in failed';
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _connect(config);
+    });
   }
 
   void _connect(ServerConfig? c) {
@@ -38,14 +70,17 @@ class _SieveAppState extends State<SieveApp> {
     _demo?.dispose();
     _demo = null;
     _config = c;
-    if (c != null) {
+    if (c != null && c.signedIn) {
       _controller = InboxController(SieveApi(c.url, c.token))..keepLive();
     }
   }
 
   Future<void> _save(ServerConfig c) async {
     await widget.store.save(c);
-    setState(() => _connect(c));
+    setState(() {
+      _signInError = null;
+      _connect(c);
+    });
   }
 
   void _startDemo() {
@@ -63,12 +98,12 @@ class _SieveAppState extends State<SieveApp> {
       setState(() {});
       return;
     }
-    // Keep the URL as a convenience; the token must be re-entered.
+    // End the session on the server, forget it here; keep the server URL for the next sign-in.
     final previous = _config;
+    await _controller?.signOut();
     await widget.store.clear();
     setState(() {
-      _connect(null);
-      _config = previous == null ? null : ServerConfig(url: previous.url, token: '');
+      _connect(previous == null ? null : ServerConfig(url: previous.url, token: ''));
     });
   }
 
@@ -88,7 +123,13 @@ class _SieveAppState extends State<SieveApp> {
       home: _loading
           ? const Scaffold(body: Center(child: CircularProgressIndicator()))
           : _controller == null
-              ? SetupScreen(onSave: _save, initial: _config, onDemo: _startDemo, defaultUrl: defaultServerUrl())
+              ? SignInScreen(
+                  onSignedIn: _save,
+                  initialUrl: _config?.url,
+                  defaultUrl: defaultServerUrl(),
+                  initialError: _signInError,
+                  onDemo: _startDemo,
+                )
               : HomeScreen(controller: _controller!, onSignOut: _signOut, demo: _demo != null),
     );
   }

@@ -15,12 +15,14 @@ class ApiException implements Exception {
   String toString() => 'HTTP $status: $message';
 }
 
+/// The session is missing, expired or was signed out: the user must sign in again.
 class UnauthorizedException extends ApiException {
-  UnauthorizedException() : super(401, 'invalid API token');
+  UnauthorizedException() : super(401, 'Your session has ended. Please sign in again.');
 }
 
 /// Client for the sieve backend REST + SSE API.
 class SieveApi {
+  /// [token] is the session token; empty before signing in.
   SieveApi(String baseUrl, this.token, {http.Client? client})
       : base = Uri.parse(baseUrl.trim().replaceAll(RegExp(r'/+$'), '')),
         _client = client ?? defaultHttpClient();
@@ -30,6 +32,9 @@ class SieveApi {
   final http.Client _client;
 
   static const _requestTimeout = Duration(seconds: 20);
+
+  /// A display_and_wait step blocks on the server until the QR is scanned or replaced (about a minute).
+  static const _stepTimeout = Duration(seconds: 160);
 
   /// The server sends a keep-alive every 15 s; silence longer than this means a dead connection.
   static const _streamIdleTimeout = Duration(seconds: 45);
@@ -51,19 +56,22 @@ class SieveApi {
       base.replace(path: '${base.path}$path', queryParameters: query?.isEmpty ?? true ? null : query);
 
   Future<http.Response> _send(String method, String path,
-      {Map<String, String>? query, Object? body, bool allowNotFound = false}) async {
-    final req = http.Request(method, _uri(path, query))..headers['authorization'] = 'Bearer $token';
+      {Map<String, String>? query, Object? body, bool allowNotFound = false, bool signIn = false, Duration? timeout}) async {
+    final req = http.Request(method, _uri(path, query));
+    if (token.isNotEmpty) req.headers['authorization'] = 'Bearer $token';
     if (body != null) {
       req.headers['content-type'] = 'application/json';
       req.body = jsonEncode(body);
     }
-    final resp = await http.Response.fromStream(await _client.send(req).timeout(_requestTimeout));
-    _check(resp.statusCode, resp.body, allowNotFound: allowNotFound);
+    final t = timeout ?? _requestTimeout;
+    final resp = await http.Response.fromStream(await _client.send(req).timeout(t)).timeout(t);
+    _check(resp.statusCode, resp.body, allowNotFound: allowNotFound, signIn: signIn);
     return resp;
   }
 
-  static void _check(int status, String body, {bool allowNotFound = false}) {
-    if (status == 401) throw UnauthorizedException();
+  /// [signIn]: a 401 means wrong credentials (show the server's message), not an ended session.
+  static void _check(int status, String body, {bool allowNotFound = false, bool signIn = false}) {
+    if (status == 401 && !signIn) throw UnauthorizedException();
     if (status >= 400 && !(allowNotFound && status == 404)) {
       String message = body;
       try {
@@ -109,6 +117,62 @@ class SieveApi {
       Settings.fromJson(jsonDecode((await _send('GET', '/v1/settings')).body) as Map<String, dynamic>);
 
   Future<void> putSettings(Settings s) => _send('PUT', '/v1/settings', body: s.toJson());
+
+  static Map<String, dynamic> _obj(http.Response r) => jsonDecode(r.body) as Map<String, dynamic>;
+
+  // ---------- accounts ----------
+
+  Future<Providers> providers() async => Providers.fromJson(_obj(await _send('GET', '/v1/auth/providers', signIn: true)));
+
+  Future<AuthSession> login(String email, String password) async => AuthSession.fromJson(
+      _obj(await _send('POST', '/v1/auth/login', body: {'email': email, 'password': password}, signIn: true)));
+
+  Future<AuthSession> register(String email, String password, {String? name}) async =>
+      AuthSession.fromJson(_obj(await _send('POST', '/v1/auth/register',
+          body: {'email': email, 'password': password, if (name != null && name.isNotEmpty) 'name': name}, signIn: true)));
+
+  /// Trades the one-time code from the Google sign-in redirect for a session.
+  Future<AuthSession> exchangeCode(String code) async =>
+      AuthSession.fromJson(_obj(await _send('POST', '/v1/auth/exchange', body: {'code': code}, signIn: true)));
+
+  /// Where to send the browser for Google sign-in; [client] is `web` or `app`.
+  String googleStartUrl(String client) => _uri('/v1/auth/google/start', {'client': client}).toString();
+
+  Future<void> logout() => _send('POST', '/v1/auth/logout');
+
+  Future<Account> me() async => Account.fromJson(_obj(await _send('GET', '/v1/me')));
+
+  /// Creates a new forwarder token for POST /v1/ingest (replacing the old one); shown once.
+  Future<String> rotateIngestToken() async => _obj(await _send('POST', '/v1/ingest-token'))['token'] as String;
+
+  Future<List<Chat>> chats() async => _list(await _send('GET', '/v1/chats')).map(Chat.fromJson).toList();
+
+  // ---------- connecting networks ----------
+
+  Future<List<Network>> networks() async =>
+      _list(await _send('GET', '/v1/networks', timeout: const Duration(seconds: 45))).map(Network.fromJson).toList();
+
+  static String _seg(String s) => Uri.encodeComponent(s);
+
+  Future<List<LoginFlow>> flows(String network) async {
+    final r = _obj(await _send('GET', '/v1/networks/${_seg(network)}/flows'));
+    return ((r['flows'] as List?) ?? const []).map((f) => LoginFlow.fromJson(f as Map<String, dynamic>)).toList();
+  }
+
+  Future<LoginStep> startLogin(String network, String flow) async =>
+      LoginStep.fromJson(_obj(await _send('POST', '/v1/networks/${_seg(network)}/login/start/${_seg(flow)}', timeout: _stepTimeout)));
+
+  /// Answers [step]: `user_input` with [values] (field id → value), or `display_and_wait` to wait for the next step.
+  Future<LoginStep> submitStep(String network, LoginStep step, String kind, [Map<String, String>? values]) async =>
+      LoginStep.fromJson(_obj(await _send(
+          'POST', '/v1/networks/${_seg(network)}/login/${_seg(step.processId)}/${_seg(step.stepId)}/${_seg(kind)}',
+          body: values ?? const <String, String>{}, timeout: _stepTimeout)));
+
+  Future<void> cancelLogin(String network, String processId) =>
+      _send('POST', '/v1/networks/${_seg(network)}/login/${_seg(processId)}/cancel');
+
+  Future<void> logoutNetwork(String network, String loginId) =>
+      _send('DELETE', '/v1/networks/${_seg(network)}/logins/${_seg(loginId)}');
 
   /// Newly shown messages as they arrive. Ends or throws when the connection drops.
   Stream<StoredMessage> live() async* {

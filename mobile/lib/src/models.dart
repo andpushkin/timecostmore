@@ -143,3 +143,171 @@ class Settings {
 
   Map<String, dynamic> toJson() => {'default_policy': defaultPolicy.name, 'ai_instructions': aiInstructions};
 }
+
+/// A conversation (direct chat, group or channel) on a network.
+class Chat {
+  const Chat({required this.network, required this.chatId, this.name, required this.lastSeen, required this.messageCount});
+
+  final String network;
+  final String chatId;
+  final String? name;
+  final int lastSeen;
+  final int messageCount;
+
+  String get label => name ?? chatId;
+
+  factory Chat.fromJson(Map<String, dynamic> j) => Chat(
+        network: j['network'] as String,
+        chatId: j['chat_id'] as String,
+        name: j['name'] as String?,
+        lastSeen: j['last_seen'] as int,
+        messageCount: j['message_count'] as int,
+      );
+}
+
+class Account {
+  const Account({required this.id, this.email, this.name, required this.hasPassword, required this.google});
+
+  final int id;
+  final String? email;
+  final String? name;
+  final bool hasPassword;
+  final bool google;
+
+  factory Account.fromJson(Map<String, dynamic> j) => Account(
+        id: j['id'] as int,
+        email: j['email'] as String?,
+        name: j['name'] as String?,
+        hasPassword: j['has_password'] as bool? ?? false,
+        google: j['google'] as bool? ?? false,
+      );
+}
+
+/// A signed-in session: the bearer token and who it belongs to.
+class AuthSession {
+  const AuthSession({required this.token, required this.account});
+  final String token;
+  final Account account;
+
+  factory AuthSession.fromJson(Map<String, dynamic> j) =>
+      AuthSession(token: j['token'] as String, account: Account.fromJson(j['account'] as Map<String, dynamic>));
+}
+
+/// What the server offers for signing in.
+class Providers {
+  const Providers({required this.registration, required this.google});
+  final bool registration;
+  final bool google;
+
+  factory Providers.fromJson(Map<String, dynamic> j) =>
+      Providers(registration: j['registration'] as bool? ?? false, google: j['google'] as bool? ?? false);
+}
+
+/// A chat network that can be connected (WhatsApp, Telegram, …) and its connected accounts.
+class Network {
+  const Network({required this.network, required this.name, required this.available, required this.logins});
+
+  final String network;
+  final String name;
+  final bool available;
+  final List<String> logins;
+
+  bool get connected => logins.isNotEmpty;
+
+  factory Network.fromJson(Map<String, dynamic> j) => Network(
+        network: j['network'] as String,
+        name: j['name'] as String,
+        available: j['available'] as bool? ?? true,
+        logins: ((j['logins'] as List?) ?? const []).cast<String>(),
+      );
+}
+
+/// One way to sign in to a network (e.g. QR code, phone number).
+class LoginFlow {
+  const LoginFlow({required this.id, required this.name, required this.description});
+  final String id;
+  final String name;
+  final String description;
+
+  factory LoginFlow.fromJson(Map<String, dynamic> j) => LoginFlow(
+        id: j['id'] as String,
+        name: j['name'] as String? ?? j['id'] as String,
+        description: j['description'] as String? ?? '',
+      );
+}
+
+/// A form field the bridge asks for (phone number, code, password, …).
+class LoginField {
+  const LoginField({required this.id, required this.type, required this.name, this.description = '', this.defaultValue, this.options = const []});
+
+  final String id;
+  final String type;
+  final String name;
+  final String description;
+  final String? defaultValue;
+  final List<String> options;
+
+  bool get secret => type == 'password';
+
+  factory LoginField.fromJson(Map<String, dynamic> j) => LoginField(
+        id: j['id'] as String,
+        type: j['type'] as String? ?? 'text',
+        name: (j['name'] as String?) ?? j['id'] as String,
+        description: j['description'] as String? ?? '',
+        defaultValue: j['default_value'] as String?,
+        options: ((j['options'] as List?) ?? const []).map((o) => '$o').toList(),
+      );
+}
+
+/// One step of a bridge sign-in (mautrix provisioning API v3), as relayed by the server.
+class LoginStep {
+  const LoginStep({
+    required this.processId,
+    required this.type,
+    required this.stepId,
+    this.instructions = '',
+    this.fields = const [],
+    this.displayType,
+    this.displayData,
+    this.userLoginId,
+  });
+
+  final String processId;
+
+  /// user_input, display_and_wait, complete (others are not supported in the app).
+  final String type;
+  final String stepId;
+  final String instructions;
+  final List<LoginField> fields;
+
+  /// For display_and_wait: qr, code, emoji or nothing.
+  final String? displayType;
+  final String? displayData;
+  final String? userLoginId;
+
+  bool get supported => const {'user_input', 'display_and_wait', 'complete'}.contains(type);
+
+  factory LoginStep.fromJson(Map<String, dynamic> j) {
+    final input = j['user_input'] as Map<String, dynamic>?;
+    final display = j['display_and_wait'] as Map<String, dynamic>?;
+    final complete = j['complete'] as Map<String, dynamic>?;
+    return LoginStep(
+      processId: j['login_id'] as String,
+      type: j['type'] as String,
+      stepId: j['step_id'] as String,
+      instructions: j['instructions'] as String? ?? '',
+      fields: ((input?['fields'] as List?) ?? const []).map((f) => LoginField.fromJson(f as Map<String, dynamic>)).toList(),
+      displayType: display?['type'] as String?,
+      displayData: display?['data'] as String?,
+      userLoginId: complete?['user_login_id'] as String?,
+    );
+  }
+}
+
+/// A sign-in that failed with a message for the user.
+class SignInError implements Exception {
+  const SignInError(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
