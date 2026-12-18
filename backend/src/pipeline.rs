@@ -6,22 +6,7 @@ use crate::store::Store;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    Duplicate,
-    Blocked,
-    Stored(StoredMessage),
-}
-
-impl Outcome {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Outcome::Duplicate => "duplicate",
-            Outcome::Blocked => "blocked",
-            Outcome::Stored(_) => "stored",
-        }
-    }
-}
+pub use crate::model::Outcome;
 
 pub struct Pipeline {
     store: Store,
@@ -40,8 +25,20 @@ impl Pipeline {
         self.tx.subscribe()
     }
 
+    /// Processes up to `concurrency` messages at once; results are in input order.
+    pub async fn process_many(&self, msgs: Vec<IncomingMessage>, concurrency: usize) -> Vec<anyhow::Result<Outcome>> {
+        use futures::StreamExt;
+        futures::stream::iter(msgs)
+            .map(|m| self.process(m))
+            .buffered(concurrency.max(1))
+            .collect()
+            .await
+    }
+
+    /// Nothing is persisted until the very end, in one transaction: a crash or error
+    /// anywhere before that leaves the message unseen, so a replay processes it again.
     pub async fn process(&self, m: IncomingMessage) -> anyhow::Result<Outcome> {
-        if self.store.seen(&m.network, &m.external_id)? {
+        if self.store.is_seen(&m.network, &m.external_id)? {
             return Ok(Outcome::Duplicate);
         }
         let settings = self.store.settings()?;
@@ -51,29 +48,32 @@ impl Pipeline {
             settings.default_policy,
         );
 
-        let (verdict, ai_status, reason) = match policy {
-            Policy::Block => {
-                self.store.touch_sender(&m, true)?;
-                return Ok(Outcome::Blocked);
-            }
-            Policy::Allow => (Verdict::Shown, AiStatus::None, None),
+        let commit = match policy {
+            Policy::Block => Commit::Blocked,
+            Policy::Allow => Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::None, ai_reason: None },
             Policy::Ai => match self.classifier.classify(&m, &settings.ai_instructions).await {
-                Ok(d) => (if d.show { Verdict::Shown } else { Verdict::Hidden }, AiStatus::Ok, Some(d.reason)),
+                Ok(d) => Commit::Message {
+                    verdict: if d.show { Verdict::Shown } else { Verdict::Hidden },
+                    policy,
+                    ai_status: AiStatus::Ok,
+                    ai_reason: Some(d.reason),
+                },
                 Err(e) => {
                     // Fail open: never lose a message because the AI is unavailable.
                     tracing::warn!(error = %e, network = %m.network, "AI classify failed; showing message");
-                    (Verdict::Shown, AiStatus::Unavailable, None)
+                    Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::Unavailable, ai_reason: None }
                 }
             },
         };
 
-        self.store.touch_sender(&m, false)?;
-        let stored = self.store.insert_message(&m, verdict, policy, ai_status, reason.as_deref())?;
-        if stored.verdict == Verdict::Shown {
-            // No subscribers is fine.
-            let _ = self.tx.send(stored.clone());
+        let out = self.store.commit(&m, commit)?;
+        if let Outcome::Stored(stored) = &out {
+            if stored.verdict == Verdict::Shown {
+                // No subscribers is fine.
+                let _ = self.tx.send(stored.clone());
+            }
         }
-        Ok(Outcome::Stored(stored))
+        Ok(out)
     }
 }
 
@@ -161,6 +161,64 @@ mod tests {
         assert_eq!(store.list_messages(Verdict::Hidden, None, 50).unwrap().len(), 1);
         assert_eq!(ai.calls(), 1, "duplicates must not cost an AI call");
         assert_eq!(store.list_senders().unwrap()[0].message_count, 1);
+    }
+
+    /// Classifier that sleeps, to simulate a slow API or a crash mid-call.
+    struct Slow(std::time::Duration);
+    impl crate::classifier::Classifier for Slow {
+        fn classify<'a>(&'a self, _: &'a IncomingMessage, _: &'a str) -> futures::future::BoxFuture<'a, Result<Decision, ClassifyError>> {
+            let d = self.0;
+            Box::pin(async move {
+                tokio::time::sleep(d).await;
+                Ok(Decision { show: true, reason: "ok".into() })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn crash_mid_classify_does_not_lose_message() {
+        let store = Store::open_memory().unwrap();
+        let hung = Arc::new(Pipeline::new(store.clone(), Arc::new(Slow(std::time::Duration::from_secs(3600)))));
+        let task = tokio::spawn({
+            let hung = hung.clone();
+            async move { hung.process(msg("whatsapp", "e1", "c", "mom", "call me")).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        task.abort(); // process dies while waiting for the AI
+        let _ = task.await;
+
+        let restarted = Pipeline::new(store.clone(), Arc::new(Fixed::new(hide())));
+        let out = restarted.process(msg("whatsapp", "e1", "c", "mom", "call me")).await.unwrap();
+        assert!(matches!(out, Outcome::Stored(_)), "replayed message must be processed, got {out:?}");
+    }
+
+    #[tokio::test]
+    async fn process_many_runs_concurrently_and_keeps_order() {
+        let store = Store::open_memory().unwrap();
+        let p = Pipeline::new(store, Arc::new(Slow(std::time::Duration::from_millis(300))));
+        let msgs: Vec<_> = (0..4).map(|i| msg("w", &format!("e{i}"), "c", "a", "x")).collect();
+        let started = std::time::Instant::now();
+        let outs = p.process_many(msgs, 4).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(900), "took {:?}", started.elapsed());
+        let ids: Vec<String> = outs
+            .into_iter()
+            .map(|o| match o.unwrap() {
+                Outcome::Stored(m) => m.msg.external_id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, ["e0", "e1", "e2", "e3"]);
+    }
+
+    #[tokio::test]
+    async fn same_message_twice_in_one_batch_stored_once() {
+        let store = Store::open_memory().unwrap();
+        let p = Pipeline::new(store.clone(), Arc::new(Slow(std::time::Duration::from_millis(50))));
+        let outs = p.process_many(vec![msg("w", "e1", "c", "a", "x"), msg("w", "e1", "c", "a", "x")], 4).await;
+        let stored = outs.iter().filter(|o| matches!(o, Ok(Outcome::Stored(_)))).count();
+        assert_eq!(stored, 1);
+        assert_eq!(store.list_messages(Verdict::Shown, None, 50).unwrap().len(), 1);
+        assert_eq!(store.list_senders().unwrap()[0].message_count, 1, "duplicate must not double-count");
     }
 
     #[tokio::test]

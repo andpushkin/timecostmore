@@ -130,6 +130,31 @@ impl Default for Settings {
     }
 }
 
+/// Result of processing one incoming message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Duplicate,
+    Blocked,
+    Stored(StoredMessage),
+}
+
+impl Outcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Outcome::Duplicate => "duplicate",
+            Outcome::Blocked => "blocked",
+            Outcome::Stored(_) => "stored",
+        }
+    }
+}
+
+/// What to persist for a message once its fate is decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Commit {
+    Blocked,
+    Message { verdict: Verdict, policy: Policy, ai_status: AiStatus, ai_reason: Option<String> },
+}
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

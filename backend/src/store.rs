@@ -74,6 +74,49 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
 
 const MESSAGE_COLS: &str = "id, network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at";
 
+fn insert_message(
+    conn: &Connection,
+    m: &IncomingMessage,
+    verdict: Verdict,
+    policy: Policy,
+    ai_status: AiStatus,
+    ai_reason: Option<&str>,
+) -> anyhow::Result<StoredMessage> {
+    let received_at = now_ms();
+    conn.execute(
+        "INSERT INTO messages (network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        rusqlite::params![
+            m.network, m.external_id, m.chat_id, m.chat_name, m.sender_id, m.sender_name, m.text, m.sent_at,
+            verdict.as_str(), policy.as_str(), ai_status.as_str(), ai_reason, received_at
+        ],
+    )?;
+    Ok(StoredMessage {
+        id: conn.last_insert_rowid(),
+        msg: m.clone(),
+        verdict,
+        policy,
+        ai_status,
+        ai_reason: ai_reason.map(str::to_owned),
+        received_at,
+    })
+}
+
+fn touch_sender(conn: &Connection, m: &IncomingMessage, blocked: bool) -> anyhow::Result<()> {
+    let (msg_inc, blk_inc) = if blocked { (0, 1) } else { (1, 0) };
+    conn.execute(
+        "INSERT INTO senders (network, sender_id, display_name, last_seen, message_count, blocked_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (network, sender_id) DO UPDATE SET
+           display_name = COALESCE(excluded.display_name, senders.display_name),
+           last_seen = excluded.last_seen,
+           message_count = senders.message_count + excluded.message_count,
+           blocked_count = senders.blocked_count + excluded.blocked_count",
+        rusqlite::params![m.network, m.sender_id, m.sender_name, now_ms(), msg_inc, blk_inc],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         Self::init(Connection::open(path)?)
@@ -93,16 +136,43 @@ impl Store {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Records the message id; returns true if it had been seen before.
-    pub fn seen(&self, network: &str, external_id: &str) -> anyhow::Result<bool> {
-        let n = self.lock().execute(
-            "INSERT OR IGNORE INTO seen (network, external_id) VALUES (?1, ?2)",
-            (network, external_id),
-        )?;
-        Ok(n == 0)
+    pub fn is_seen(&self, network: &str, external_id: &str) -> anyhow::Result<bool> {
+        use rusqlite::OptionalExtension;
+        let hit: Option<i64> = self
+            .lock()
+            .query_row("SELECT 1 FROM seen WHERE network = ?1 AND external_id = ?2", (network, external_id), |r| r.get(0))
+            .optional()?;
+        Ok(hit.is_some())
     }
 
-    pub fn insert_message(
+    /// Atomically: mark seen, update sender counters, store the message (unless blocked).
+    /// Returns `Duplicate` without changing anything if the message was already committed.
+    pub fn commit(&self, m: &IncomingMessage, c: Commit) -> anyhow::Result<Outcome> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let fresh = tx.execute(
+            "INSERT OR IGNORE INTO seen (network, external_id) VALUES (?1, ?2)",
+            (&m.network, &m.external_id),
+        )?;
+        if fresh == 0 {
+            return Ok(Outcome::Duplicate); // tx dropped = rolled back (nothing written)
+        }
+        let out = match c {
+            Commit::Blocked => {
+                touch_sender(&tx, m, true)?;
+                Outcome::Blocked
+            }
+            Commit::Message { verdict, policy, ai_status, ai_reason } => {
+                touch_sender(&tx, m, false)?;
+                Outcome::Stored(insert_message(&tx, m, verdict, policy, ai_status, ai_reason.as_deref())?)
+            }
+        };
+        tx.commit()?;
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_message(
         &self,
         m: &IncomingMessage,
         verdict: Verdict,
@@ -110,25 +180,12 @@ impl Store {
         ai_status: AiStatus,
         ai_reason: Option<&str>,
     ) -> anyhow::Result<StoredMessage> {
-        let received_at = now_ms();
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO messages (network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            rusqlite::params![
-                m.network, m.external_id, m.chat_id, m.chat_name, m.sender_id, m.sender_name, m.text, m.sent_at,
-                verdict.as_str(), policy.as_str(), ai_status.as_str(), ai_reason, received_at
-            ],
-        )?;
-        Ok(StoredMessage {
-            id: conn.last_insert_rowid(),
-            msg: m.clone(),
-            verdict,
-            policy,
-            ai_status,
-            ai_reason: ai_reason.map(str::to_owned),
-            received_at,
-        })
+        insert_message(&self.lock(), m, verdict, policy, ai_status, ai_reason)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn touch_sender(&self, m: &IncomingMessage, blocked: bool) -> anyhow::Result<()> {
+        touch_sender(&self.lock(), m, blocked)
     }
 
     /// Newest first; `before` is an exclusive upper bound on id.
@@ -139,21 +196,6 @@ impl Store {
         ))?;
         let rows = stmt.query_map((view.as_str(), before.unwrap_or(i64::MAX), limit), row_to_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    pub fn touch_sender(&self, m: &IncomingMessage, blocked: bool) -> anyhow::Result<()> {
-        let (msg_inc, blk_inc) = if blocked { (0, 1) } else { (1, 0) };
-        self.lock().execute(
-            "INSERT INTO senders (network, sender_id, display_name, last_seen, message_count, blocked_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (network, sender_id) DO UPDATE SET
-               display_name = COALESCE(excluded.display_name, senders.display_name),
-               last_seen = excluded.last_seen,
-               message_count = senders.message_count + excluded.message_count,
-               blocked_count = senders.blocked_count + excluded.blocked_count",
-            rusqlite::params![m.network, m.sender_id, m.sender_name, now_ms(), msg_inc, blk_inc],
-        )?;
-        Ok(())
     }
 
     pub fn list_senders(&self) -> anyhow::Result<Vec<Sender>> {
@@ -275,11 +317,32 @@ mod tests {
     }
 
     #[test]
-    fn seen_dedupes() {
+    fn commit_dedupes_and_counts_once() {
         let s = Store::open_memory().unwrap();
-        assert!(!s.seen("whatsapp", "e1").unwrap());
-        assert!(s.seen("whatsapp", "e1").unwrap());
-        assert!(!s.seen("telegram", "e1").unwrap(), "dedupe is per network");
+        let m = msg("whatsapp", "e1", "c", "a", "hi");
+        assert!(!s.is_seen("whatsapp", "e1").unwrap());
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        assert!(matches!(s.commit(&m, c.clone()).unwrap(), Outcome::Stored(_)));
+        assert!(s.is_seen("whatsapp", "e1").unwrap());
+        assert!(!s.is_seen("telegram", "e1").unwrap(), "dedupe is per network");
+        assert_eq!(s.commit(&m, c).unwrap(), Outcome::Duplicate);
+        assert_eq!(s.commit(&m, Commit::Blocked).unwrap(), Outcome::Duplicate);
+        assert_eq!(s.list_senders().unwrap()[0].message_count, 1);
+        assert_eq!(s.list_messages(Verdict::Shown, None, 50).unwrap().len(), 1);
+        let b = msg("whatsapp", "e2", "c", "spam", "x");
+        assert_eq!(s.commit(&b, Commit::Blocked).unwrap(), Outcome::Blocked);
+        assert!(s.is_seen("whatsapp", "e2").unwrap());
+    }
+
+    #[test]
+    fn failed_commit_leaves_no_seen_marker() {
+        let s = Store::open_memory().unwrap();
+        s.lock().execute_batch("DROP TABLE messages").unwrap();
+        let m = msg("whatsapp", "e1", "c", "a", "hi");
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        assert!(s.commit(&m, c).is_err());
+        assert!(!s.is_seen("whatsapp", "e1").unwrap(), "retry must not be treated as duplicate");
+        assert!(s.list_senders().unwrap().is_empty(), "sender count rolled back too");
     }
 
     #[test]
