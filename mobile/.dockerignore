@@ -1,0 +1,8 @@
+build/
+.dart_tool/
+android/.gradle/
+android/local.properties
+android/key.properties
+*.jks
+ios/Pods/
+flutterw

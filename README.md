@@ -26,18 +26,44 @@ Android notification forwarder, scripts ─────────────�
 - Telegram's user API is official (bring your own `api_id`).
 - Bridges must have Matrix-side encryption **off** (the mautrix default); sieve skips encrypted events.
 
-## Run locally
+## Build (Docker only)
+
+The host needs only Docker with BuildKit. Every build runs the tests first.
 
 ```bash
-cd backend
-cargo test
-cp sieve.example.toml sieve.toml          # remove [matrix] to use HTTP ingest only
-export SIEVE_API_TOKEN=$(openssl rand -hex 32) SIEVE_INGEST_TOKEN=$(openssl rand -hex 32)
-export ANTHROPIC_API_KEY=...              # optional; without it `ai` senders are shown unfiltered
-cargo run --release -- sieve.toml
+make test            # backend (cargo test) + mobile (flutter analyze + flutter test)
+make backend         # dist/sieve: Linux binary
+make backend-image   # sieve:latest, the distroless runtime image (~48 MB)
+make apk             # dist/sieve-inbox.apk: Android app
+make apk KEYSTORE=upload-keystore.jks KEYPROPS=key.properties   # release-signed APK
 ```
 
-About 7 MB RSS idle, 7 MB binary.
+Without a keystore, the APK is signed with a debug key that is kept in the Docker build cache, so updates install over
+the previous version. Use your own keystore before distributing the APK.
+`key.properties`: `storeFile=upload-keystore.jks`, `storePassword=…`, `keyAlias=…`, `keyPassword=…`.
+
+To run any Flutter command without installing Flutter: `mobile/flutterw flutter <args>`.
+
+### Run the backend
+
+```bash
+cp backend/sieve.example.toml sieve.toml   # remove [matrix] to use HTTP ingest only; set listen = "0.0.0.0:8787"
+docker run --rm -p 8787:8787 -v $PWD/sieve.toml:/config/sieve.toml:ro -v sieve-data:/data \
+  -e SIEVE_API_TOKEN=$(openssl rand -hex 32) -e SIEVE_INGEST_TOKEN=$(openssl rand -hex 32) \
+  -e ANTHROPIC_API_KEY=... sieve:latest      # without the key, `ai` senders are shown unfiltered
+```
+
+The backend uses about 7 MB of RAM when idle.
+
+## Mobile app (Android now, iOS later)
+
+`mobile/` is a Flutter app, so one Dart codebase serves both Android and iOS. Its tabs: **Inbox** (live),
+**Hidden** (AI-filtered, with the AI's reason and an "Always show this sender" button), **Contacts** (set
+Default/Allow/AI/Block per sender), and **Settings** (default policy, AI instructions, server). The token is stored in
+Android Keystore or iOS Keychain. HTTPS is required, except for `localhost` and the emulator host `10.0.2.2`.
+
+**iOS:** Apple's tools run only on macOS, so the iOS build can't run in Docker. On a Mac with Xcode,
+run `cd mobile && flutter build ipa`, or use a macOS CI runner. No code changes are needed.
 
 ## Deploy with bridges
 
@@ -58,6 +84,7 @@ All `/v1/*` endpoints need `Authorization: Bearer $SIEVE_API_TOKEN`, except `/v1
 | Endpoint | |
 |---|---|
 | `GET /v1/messages?view=inbox\|hidden&before=<id>&limit=50` | newest first; page with `before` = last id |
+| `POST /v1/messages/{id}/show` | move a hidden message to the inbox (owner overrides the AI) |
 | `GET /v1/stream` | Server-Sent Events: `event: message`, data = message JSON (shown ones only) |
 | `GET /v1/senders` | everyone seen, with `message_count` / `blocked_count`, so you can assign policies |
 | `GET/PUT/DELETE /v1/rules` | `{"scope":"sender"\|"chat","network":"whatsapp","key":"<sender_id or chat_id>","policy":"allow"\|"ai"\|"block"}` |

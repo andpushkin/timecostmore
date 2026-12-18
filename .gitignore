@@ -6,3 +6,4 @@ backend/target
 .env
 deploy/bridges/
 deploy/sieve.toml
+dist/

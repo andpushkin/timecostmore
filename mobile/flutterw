@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+# Run any flutter/dart command inside the pinned Flutter Docker image, e.g.:
+#   ./flutterw flutter test
+#   ./flutterw flutter pub add some_package
+set -e
+IMAGE=ghcr.io/cirruslabs/flutter:3.44.0
+cd "$(dirname "$0")"
+docker run --rm -v "$PWD":/app -w /app -v sieve-pub-cache:/root/.pub-cache "$IMAGE" \
+  sh -c "$* ; status=\$?; chown -R $(id -u):$(id -g) /app; exit \$status"

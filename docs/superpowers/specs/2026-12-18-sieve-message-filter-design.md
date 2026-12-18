@@ -155,3 +155,22 @@ All under bearer auth (`SIEVE_API_TOKEN`); ingest has its own token (`SIEVE_INGE
 - SSE keep-alive interval; pagination details.
 - Phase 2: push notifications (UnifiedPush/ntfy or FCM), native `whatsapp-rust`/`grammers` connectors,
   E2EE in Matrix connector, media, replying, chat-context window for AI (last N messages), Message Batches for digest mode.
+
+## 7. Addendum (2026-12-18): mobile app and Docker builds
+
+User requirements: build the backend and the Android app with Docker; an iOS app will follow, so the Android app
+must be written in a language that is shared with iOS.
+
+- **Flutter (Dart) [call]**, in `mobile/`. One codebase for Android and iOS (UI and logic).
+  Considered: Kotlin Multiplatform + Compose Multiplatform. It is viable, but its Gradle and Kotlin/Native toolchain
+  is more fragile to build in Docker and brings no benefit for a list/settings app. React Native was not considered
+  further, to keep a single language and avoid a JS toolchain.
+- Screens: setup (URL + token, stored in Keychain/Keystore), Inbox (SSE live, reconnect with backoff and re-fetch),
+  Hidden (AI reason, "Always show this sender" = allow rule + `POST /v1/messages/{id}/show`), Contacts (per-sender
+  Default/Allow/AI/Block), Settings.
+- HTTPS required; plain HTTP only for localhost and the emulator host.
+- Builds: `backend/Dockerfile` and `mobile/Dockerfile` have `test` / `export` stages; the root `Makefile` drives them.
+  The Flutter image is pinned (`ghcr.io/cirruslabs/flutter:3.44.0`).
+- **iOS can't be built in Docker** (Xcode is macOS-only); it builds from the same code on a Mac or macOS CI.
+- Phase 2: push notifications while the app is in the background (FCM/APNs or UnifiedPush), which needs a backend
+  push hook.
