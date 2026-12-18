@@ -21,6 +21,10 @@ pub struct Config {
     /// Address people use to reach this server, e.g. `https://sieve.example.com` (needed for Google sign-in).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    /// Address of the web app when another host serves it, e.g. `https://app.example.com`: that page may call
+    /// this API from the browser (CORS), and Google sign-in sends web users back there. Default: `public_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
     #[serde(default)]
     pub auth: AuthToml,
     #[serde(default)]
@@ -156,6 +160,9 @@ impl Config {
         }
         if let Some(u) = &c.public_url {
             http_url("public_url", u)?;
+        }
+        if let Some(u) = &c.web_url {
+            http_url("web_url", u)?;
         }
         http_url("ai.base_url", &c.ai.base_url)?;
         if let Some(g) = &c.auth.google {
@@ -399,6 +406,7 @@ mod tests {
         assert_eq!(c.with_setting("hidden_retention_days", "30").unwrap().hidden_retention_days, 30);
         assert!(!c.with_setting("auth.registration", "false").unwrap().auth.registration);
         assert_eq!(c.with_setting("public_url", "https://s.example").unwrap().public_url.as_deref(), Some("https://s.example"));
+        assert_eq!(c.with_setting("web_url", "https://app.example").unwrap().web_url.as_deref(), Some("https://app.example"));
         let err = c.with_setting("ai.modle", "x").unwrap_err().to_string();
         assert!(err.contains("modle"), "typos are refused: {err}");
         assert!(c.with_setting("hidden_retention_days", "lots").is_err(), "wrong type");
@@ -421,6 +429,7 @@ mod tests {
         for (key, bad) in [
             ("public_url", "sieve.example.com"),
             ("public_url", "ftp://sieve.example.com"),
+            ("web_url", "app.example.com"),
             ("listen", "localhost"),
             ("matrix", r#"{"homeserver":"tuwunel:8008"}"#),
             ("ai.base_url", "api.anthropic.com"),

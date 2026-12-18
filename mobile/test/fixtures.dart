@@ -46,6 +46,9 @@ class FakeBackend {
   /// Bridge sign-ins the app cancelled (process ids).
   final cancelled = <String>[];
 
+  /// Statuses a proxy answers the next WhatsApp QR waits with, before the real answer (e.g. Cloudflare's 524).
+  List<int> waitGatewayTimeouts = [];
+
   MockClient get client => MockClient.streaming((req, bodyStream) async {
         final body = await bodyStream.bytesToString();
         final copy = http.Request(req.method, req.url)
@@ -98,6 +101,10 @@ class FakeBackend {
               'display_and_wait': {'type': 'qr', 'data': 'QR-1'},
             });
           case 'POST /v1/networks/whatsapp/login/p1/fi.mau.whatsapp.login.qr/display_and_wait':
+            if (waitGatewayTimeouts.isNotEmpty) {
+              return http.StreamedResponse(Stream.value(utf8.encode('<html>A timeout occurred</html>')),
+                  waitGatewayTimeouts.removeAt(0), headers: {'content-type': 'text/html'});
+            }
             return _json(200, {
               'login_id': 'p1',
               'type': 'complete',

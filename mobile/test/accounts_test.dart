@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -61,6 +62,16 @@ void main() {
       await api.cancelLogin('whatsapp', 'p1');
       await api.logoutNetwork('telegram', '777');
       expect(fake.requests.every((r) => r.headers['authorization'] == 'Bearer sess'), isTrue);
+    });
+
+    test('a proxy cutting a long wait (Cloudflare 524, gateway 504) means "keep waiting"', () async {
+      final fake = FakeBackend()..waitGatewayTimeouts = [524, 504];
+      final api = SieveApi('https://s.example', 'sess', client: fake.client);
+      final step = await api.startLogin('whatsapp', 'qr');
+      for (var i = 0; i < 2; i++) {
+        await expectLater(api.submitStep('whatsapp', step, 'display_and_wait'), throwsA(isA<TimeoutException>()));
+      }
+      expect((await api.submitStep('whatsapp', step, 'display_and_wait')).type, 'complete');
     });
 
     test('user_input steps parse fields and send values', () {

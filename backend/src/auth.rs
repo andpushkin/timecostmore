@@ -282,6 +282,8 @@ impl GoogleAuth {
 pub struct AuthService {
     pub registration: bool,
     pub public_url: Option<String>,
+    /// Where the web app lives, if not at `public_url`.
+    pub web_url: Option<String>,
     pub google: Option<GoogleAuth>,
     pub codes: SignInCodes,
     pub limiter: LoginLimiter,
@@ -294,6 +296,7 @@ impl AuthService {
         Self {
             registration,
             public_url,
+            web_url: None,
             google,
             codes: SignInCodes::default(),
             limiter: LoginLimiter::default(),
@@ -301,10 +304,18 @@ impl AuthService {
         }
     }
 
+    pub fn with_web_url(mut self, web_url: Option<String>) -> Self {
+        self.web_url = web_url;
+        self
+    }
+
     /// Where the browser goes after Google: `?auth_code=` / `?auth_error=` for web, `code=` / `error=` for the apps.
     pub fn client_redirect(&self, client: ClientKind, result: Result<&str, &str>) -> String {
         let (base, ok_key, err_key) = match client {
-            ClientKind::Web => (format!("{}/", self.public_url.as_deref().unwrap_or("").trim_end_matches('/')), "auth_code", "auth_error"),
+            ClientKind::Web => {
+                let web = self.web_url.as_deref().or(self.public_url.as_deref()).unwrap_or("");
+                (format!("{}/", web.trim_end_matches('/')), "auth_code", "auth_error")
+            }
             ClientKind::App => (APP_CALLBACK.to_owned(), "code", "error"),
         };
         let (k, v) = match result {
@@ -321,6 +332,17 @@ impl AuthService {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    /// A web app on its own host gets Google sign-ins back there, not on the API host.
+    #[test]
+    fn web_sign_in_returns_to_the_web_app() {
+        let api_only = AuthService::new(true, Some("https://api.example".into()), None);
+        let to = api_only.client_redirect(ClientKind::Web, Ok("c1"));
+        assert_eq!(to, "https://api.example/?auth_code=c1");
+        let split = AuthService::new(true, Some("https://api.example".into()), None).with_web_url(Some("https://app.example/".into()));
+        assert_eq!(split.client_redirect(ClientKind::Web, Ok("c1")), "https://app.example/?auth_code=c1");
+        assert_eq!(split.client_redirect(ClientKind::Web, Err("no")), "https://app.example/?auth_error=no");
+    }
 
     /// Argon2 needs 19 MiB per run: only a few may run at once, however many requests arrive.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

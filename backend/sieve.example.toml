@@ -20,6 +20,9 @@ hidden_retention_days = 14
 web_root = "/srv/web"
 # How people reach this server (behind your TLS proxy). Needed for Google sign-in.
 public_url = "https://sieve.example.com"
+# Only when another host serves the web app (built with --dart-define=SIEVE_SERVER=<public_url>): that page may then
+# call this API from the browser, and Google sign-in returns web users there.
+# web_url = "https://app.example.com"
 
 [auth]
 # Set to false once everyone who should have an account has one.

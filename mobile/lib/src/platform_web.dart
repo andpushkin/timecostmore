@@ -4,9 +4,13 @@ import 'package:web/web.dart' as web;
 
 http.Client defaultHttpClient() => FetchClient(mode: RequestMode.cors);
 
-String? defaultServerUrl() => Uri.base.origin;
+/// The backend's address, fixed at build time when the web app is hosted apart from it
+/// (`flutter build web --dart-define=SIEVE_SERVER=https://api.example.com`); otherwise the page's own origin.
+const _server = String.fromEnvironment('SIEVE_SERVER');
 
-/// The server sends the browser back to `{public_url}/?auth_code=…`.
+String? defaultServerUrl() => _server.isNotEmpty ? _server : Uri.base.origin;
+
+/// The server sends the browser back to `{web_url or public_url}/?auth_code=…`.
 const googleClient = 'web';
 
 const _verifierKey = 'sieve.google_verifier';

@@ -67,6 +67,20 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Lets the web app at `web_url` (served from another host) call the API from the browser. Sessions travel in the
+/// `Authorization` header, never in cookies, so no credentials mode is needed; other sites get no CORS headers.
+pub fn with_cors(app: Router, web_url: &str) -> anyhow::Result<Router> {
+    use axum::http::Method;
+    use tower_http::cors::CorsLayer;
+    let origin = reqwest::Url::parse(web_url)?.origin().ascii_serialization();
+    let cors = CorsLayer::new()
+        .allow_origin(tower_http::cors::AllowOrigin::list([HeaderValue::from_str(&origin)?]))
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+        .max_age(Duration::from_secs(3600));
+    Ok(app.layer(cors))
+}
+
 /// Serves the Flutter web build from `root` for every path the API doesn't own.
 /// Unknown page paths get `index.html` so the app can route them; unknown `/v1/*` paths stay 404.
 pub fn with_web(app: Router, root: &std::path::Path) -> Router {

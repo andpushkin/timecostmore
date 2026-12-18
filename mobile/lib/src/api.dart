@@ -165,10 +165,20 @@ class SieveApi {
       LoginStep.fromJson(_obj(await _send('POST', '/v1/networks/${_seg(network)}/login/start/${_seg(flow)}', timeout: _stepTimeout)));
 
   /// Answers [step]: `user_input` with [values] (field id → value), or `display_and_wait` to wait for the next step.
-  Future<LoginStep> submitStep(String network, LoginStep step, String kind, [Map<String, String>? values]) async =>
-      LoginStep.fromJson(_obj(await _send(
+  /// A `display_and_wait` that a proxy cut off (Cloudflare gives up after 100 s with 524, gateways with 504)
+  /// throws [TimeoutException] like a client-side timeout: nothing happened yet, so the caller asks again.
+  Future<LoginStep> submitStep(String network, LoginStep step, String kind, [Map<String, String>? values]) async {
+    try {
+      return LoginStep.fromJson(_obj(await _send(
           'POST', '/v1/networks/${_seg(network)}/login/${_seg(step.processId)}/${_seg(step.stepId)}/${_seg(kind)}',
           body: values ?? const <String, String>{}, timeout: _stepTimeout)));
+    } on ApiException catch (e) {
+      if (kind == 'display_and_wait' && (e.status == 504 || e.status == 524)) {
+        throw TimeoutException('proxy ended the wait (HTTP ${e.status})');
+      }
+      rethrow;
+    }
+  }
 
   Future<void> cancelLogin(String network, String processId) =>
       _send('POST', '/v1/networks/${_seg(network)}/login/${_seg(processId)}/cancel');

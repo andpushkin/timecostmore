@@ -1,4 +1,4 @@
-use sieve::api::{AppState, router, with_web};
+use sieve::api::{AppState, router, with_cors, with_web};
 use sieve::classifier::claude::ClaudeClassifier;
 use sieve::classifier::{Classifier, ClassifyError, Fixed};
 use sieve::config::Config;
@@ -113,7 +113,7 @@ async fn serve(db_path: &str, import: Option<&str>) -> anyhow::Result<()> {
         }
         _ => None,
     };
-    let auth = Arc::new(AuthService::new(cfg.auth.registration, cfg.public_url.clone(), google));
+    let auth = Arc::new(AuthService::new(cfg.auth.registration, cfg.public_url.clone(), google).with_web_url(cfg.web_url.clone()));
     let hub = match (&cfg.matrix, secrets.matrix_registration_token, secrets.secret_key) {
         (Some(m), Some(token), Some(key)) => {
             let hub = Arc::new(Hub::new(db.clone(), pipeline.clone(), m.homeserver.clone(), token, key, cfg.matrix_prefixes()));
@@ -152,6 +152,10 @@ async fn serve(db_path: &str, import: Option<&str>) -> anyhow::Result<()> {
         }
         Some(root) => tracing::warn!(root = %root.display(), "web_root has no index.html; web app not served"),
         None => {}
+    }
+    if let Some(web_url) = &cfg.web_url {
+        tracing::info!(web_url = %web_url, "the web app at web_url may call this API");
+        app = with_cors(app, web_url)?;
     }
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!(addr = %cfg.listen, "sieve listening");
