@@ -62,10 +62,40 @@ async fn main() -> anyhow::Result<()> {
     });
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!(addr = %cfg.listen, "sieve listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutting down");
+        let _ = stop_tx.send(true);
+    });
+    let mut graceful = stop_rx.clone();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = graceful.changed().await;
+    });
+    let mut grace = stop_rx;
+    tokio::select! {
+        r = std::future::IntoFuture::into_future(server) => r?,
+        // SSE streams never end on their own; don't wait for them forever.
+        _ = async {
+            let _ = grace.changed().await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } => tracing::info!("closed remaining streams after grace period"),
+    }
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM (what `docker stop` sends to PID 1).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }

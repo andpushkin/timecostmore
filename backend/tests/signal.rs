@@ -1,0 +1,56 @@
+//! The binary must shut down cleanly on SIGTERM (it is PID 1 in Docker), even with an open SSE stream.
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[test]
+fn sigterm_exits_cleanly_with_open_sse_stream() {
+    let dir = std::env::temp_dir().join(format!("sieve-sig-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let cfg = dir.join("sieve.toml");
+    std::fs::write(&cfg, format!("listen = \"127.0.0.1:{port}\"\ndb_path = \"{}\"\n", dir.join("t.db").display())).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sieve"))
+        .arg(&cfg)
+        .env("SIEVE_API_TOKEN", "a")
+        .env("SIEVE_INGEST_TOKEN", "b")
+        .env_remove("ANTHROPIC_API_KEY")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait until listening.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut sse = loop {
+        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    sse.write_all(b"GET /v1/stream HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\n\r\n").unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0u8; 64];
+    let n = sse.read(&mut buf).unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"), "SSE stream open");
+
+    let started = Instant::now();
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if started.elapsed() > Duration::from_secs(9) {
+            let _ = child.kill();
+            panic!("did not exit within 9s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "expected clean exit, got {status:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
