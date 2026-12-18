@@ -76,4 +76,19 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(HomeScreen.instructionsKey), findsOneWidget);
   });
+
+  testWidgets('setup offers a demo without a server', (tester) async {
+    var demo = false;
+    await tester.pumpWidget(MaterialApp(home: SetupScreen(onSave: (_) {}, onDemo: () => demo = true)));
+    await tester.tap(find.byKey(SetupScreen.demoKey));
+    expect(demo, isTrue);
+  });
+
+  testWidgets('home shows a demo badge in demo mode', (tester) async {
+    final c = InboxController(SieveApi('https://h', 't', client: FakeBackend().client));
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(controller: c, onSignOut: () {}, demo: true)));
+    expect(find.text('DEMO'), findsOneWidget);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(controller: c, onSignOut: () {})));
+    expect(find.text('DEMO'), findsNothing);
+  });
 }

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../api.dart';
 import '../config_store.dart';
 import '../controller.dart';
+import '../demo.dart';
 import 'home_screen.dart';
 import 'setup_screen.dart';
 
@@ -19,6 +20,7 @@ class _SieveAppState extends State<SieveApp> {
   bool _loading = true;
   ServerConfig? _config;
   InboxController? _controller;
+  DemoBackend? _demo;
 
   @override
   void initState() {
@@ -32,6 +34,8 @@ class _SieveAppState extends State<SieveApp> {
   void _connect(ServerConfig? c) {
     _controller?.dispose();
     _controller = null;
+    _demo?.dispose();
+    _demo = null;
     _config = c;
     if (c != null) {
       _controller = InboxController(SieveApi(c.url, c.token))..keepLive();
@@ -43,7 +47,21 @@ class _SieveAppState extends State<SieveApp> {
     setState(() => _connect(c));
   }
 
+  void _startDemo() {
+    setState(() {
+      _connect(null);
+      _demo = DemoBackend();
+      _controller = InboxController(SieveApi(DemoBackend.url, 'demo', client: _demo!.client))..keepLive();
+    });
+  }
+
   Future<void> _signOut() async {
+    if (_demo != null) {
+      setState(() => _connect(null)); // leaving the demo keeps any saved real server config untouched
+      _config = await widget.store.load();
+      setState(() {});
+      return;
+    }
     // Keep the URL as a convenience; the token must be re-entered.
     final previous = _config;
     await widget.store.clear();
@@ -56,6 +74,7 @@ class _SieveAppState extends State<SieveApp> {
   @override
   void dispose() {
     _controller?.dispose();
+    _demo?.dispose();
     super.dispose();
   }
 
@@ -68,8 +87,8 @@ class _SieveAppState extends State<SieveApp> {
       home: _loading
           ? const Scaffold(body: Center(child: CircularProgressIndicator()))
           : _controller == null
-              ? SetupScreen(onSave: _save, initial: _config)
-              : HomeScreen(controller: _controller!, onSignOut: _signOut),
+              ? SetupScreen(onSave: _save, initial: _config, onDemo: _startDemo)
+              : HomeScreen(controller: _controller!, onSignOut: _signOut, demo: _demo != null),
     );
   }
 }

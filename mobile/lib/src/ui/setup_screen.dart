@@ -5,14 +5,18 @@ import '../config_store.dart';
 
 /// First-run screen: where is the server and what is the API token.
 class SetupScreen extends StatefulWidget {
-  const SetupScreen({super.key, required this.onSave, this.initial});
+  const SetupScreen({super.key, required this.onSave, this.initial, this.onDemo});
 
   static const urlKey = Key('setup-url');
   static const tokenKey = Key('setup-token');
   static const saveKey = Key('setup-save');
+  static const demoKey = Key('setup-demo');
 
   final void Function(ServerConfig) onSave;
   final ServerConfig? initial;
+
+  /// Starts the app on built-in sample data (no server needed).
+  final VoidCallback? onDemo;
 
   @override
   State<SetupScreen> createState() => _SetupScreenState();
@@ -75,6 +79,15 @@ class _SetupScreenState extends State<SetupScreen> {
               ),
               const SizedBox(height: 24),
               FilledButton(key: SetupScreen.saveKey, onPressed: _save, child: const Text('Connect')),
+              if (widget.onDemo != null) ...[
+                const SizedBox(height: 32),
+                const Text('No server yet?', textAlign: TextAlign.center),
+                TextButton(
+                  key: SetupScreen.demoKey,
+                  onPressed: widget.onDemo,
+                  child: const Text('Try the demo with sample messages'),
+                ),
+              ],
             ],
           ),
         ),

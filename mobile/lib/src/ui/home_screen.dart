@@ -5,12 +5,15 @@ import '../models.dart';
 import 'message_tile.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.controller, required this.onSignOut});
+  const HomeScreen({super.key, required this.controller, required this.onSignOut, this.demo = false});
 
   static const instructionsKey = Key('ai-instructions');
 
   final InboxController controller;
   final VoidCallback onSignOut;
+
+  /// Running on built-in sample data.
+  final bool demo;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -28,6 +31,11 @@ class _HomeScreenState extends State<HomeScreen> {
         appBar: AppBar(
           title: const Text('Sieve'),
           actions: [
+            if (widget.demo)
+              Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: Chip(label: const Text('DEMO'), visualDensity: VisualDensity.compact),
+              ),
             Padding(
               padding: const EdgeInsets.only(right: 16),
               child: Tooltip(
