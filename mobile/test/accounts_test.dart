@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sieve_inbox/src/api.dart';
+import 'package:sieve_inbox/src/auth_challenge.dart';
 import 'package:sieve_inbox/src/controller.dart';
 import 'package:sieve_inbox/src/demo.dart';
 import 'package:sieve_inbox/src/models.dart';
@@ -35,10 +36,10 @@ void main() {
       expect((await api.register('new@x.io', 'password-123', name: 'New')).token, 'sess-new');
       await expectLater(api.register('taken@x.io', 'password-123'),
           throwsA(isA<ApiException>().having((e) => e.status, 'status', 409)));
-      expect((await api.exchangeCode('good')).token, 'sess-g');
+      expect((await api.exchangeCode('good', 'my-verifier')).token, 'sess-g');
       final p = await api.providers();
       expect((p.google, p.registration), (true, true));
-      expect(api.googleStartUrl('web'), 'https://s.example/v1/auth/google/start?client=web');
+      expect(api.googleStartUrl('web', 'CH'), 'https://s.example/v1/auth/google/start?client=web&challenge=CH');
     });
   });
 
@@ -137,5 +138,13 @@ void main() {
       expect((await api.networks()).firstWhere((n) => n.network == 'telegram').connected, isFalse);
       demo.dispose();
     });
+  });
+
+  test('Google sign-in challenge is base64url(SHA-256(verifier)), as the server checks', () {
+    expect(challengeFor('abc'), 'ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0');
+    final v = newVerifier();
+    expect(v.length, greaterThanOrEqualTo(43));
+    expect(RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(v), isTrue);
+    expect(newVerifier(), isNot(v));
   });
 }

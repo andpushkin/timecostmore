@@ -132,11 +132,13 @@ class SieveApi {
           body: {'email': email, 'password': password, if (name != null && name.isNotEmpty) 'name': name}, signIn: true)));
 
   /// Trades the one-time code from the Google sign-in redirect for a session.
-  Future<AuthSession> exchangeCode(String code) async =>
-      AuthSession.fromJson(_obj(await _send('POST', '/v1/auth/exchange', body: {'code': code}, signIn: true)));
+  /// [verifier] is the secret whose challenge started this sign-in (see `auth_challenge.dart`).
+  Future<AuthSession> exchangeCode(String code, String verifier) async => AuthSession.fromJson(
+      _obj(await _send('POST', '/v1/auth/exchange', body: {'code': code, 'verifier': verifier}, signIn: true)));
 
-  /// Where to send the browser for Google sign-in; [client] is `web` or `app`.
-  String googleStartUrl(String client) => _uri('/v1/auth/google/start', {'client': client}).toString();
+  /// Where to send the browser for Google sign-in; [client] is `web` or `app`, [challenge] from `challengeFor`.
+  String googleStartUrl(String client, String challenge) =>
+      _uri('/v1/auth/google/start', {'client': client, 'challenge': challenge}).toString();
 
   Future<void> logout() => _send('POST', '/v1/auth/logout');
 

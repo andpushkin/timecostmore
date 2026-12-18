@@ -12,7 +12,8 @@ String? defaultServerUrl() => null;
 const googleClient = 'app';
 
 /// Opens Google sign-in in a browser tab; returns the one-time code, or null if the user closed it.
-Future<String?> googleSignIn(String startUrl) async {
+/// The verifier stays in memory here: the app is still running when the browser tab returns.
+Future<String?> googleSignIn(String startUrl, String verifier) async {
   final String result;
   try {
     result = await FlutterWebAuth2.authenticate(url: startUrl, callbackUrlScheme: 'app.sieve.inbox');
@@ -27,4 +28,4 @@ Future<String?> googleSignIn(String startUrl) async {
 }
 
 /// Only the web app comes back from Google through a page load.
-({String? code, String? error})? pendingAuthResult() => null;
+({String? code, String? error, String verifier})? pendingAuthResult() => null;

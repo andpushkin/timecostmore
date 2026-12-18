@@ -41,7 +41,7 @@ class _SieveAppState extends State<SieveApp> {
         final api = url == null ? null : SieveApi(url, '');
         try {
           if (api == null) throw const SignInError('No server to finish signing in with');
-          final session = await api.exchangeCode(pending.code!);
+          final session = await api.exchangeCode(pending.code!, pending.verifier);
           config = ServerConfig(url: url!, token: session.token);
           await widget.store.save(config);
         } on ApiException catch (e) {

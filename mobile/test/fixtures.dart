@@ -40,6 +40,12 @@ class FakeBackend {
   ];
   bool loggedOut = false;
 
+  /// The verifier the app presented when exchanging a Google sign-in code.
+  String? exchangeVerifier;
+
+  /// Bridge sign-ins the app cancelled (process ids).
+  final cancelled = <String>[];
+
   MockClient get client => MockClient.streaming((req, bodyStream) async {
         final body = await bodyStream.bytesToString();
         final copy = http.Request(req.method, req.url)
@@ -61,6 +67,8 @@ class FakeBackend {
             return _json(201, {'token': 'sess-new', 'account': _account(b['email'] as String)});
           case 'POST /v1/auth/exchange':
             final b = jsonDecode(body) as Map<String, dynamic>;
+            if (b['verifier'] == null) return _json(400, {'error': 'verifier is required'});
+            exchangeVerifier = b['verifier'] as String;
             if (b['code'] != 'good') return _json(401, {'error': 'Sign-in link expired; try again'});
             return _json(200, {'token': 'sess-g', 'account': _account('g@gmail.com')});
           case 'POST /v1/auth/logout':
@@ -97,7 +105,36 @@ class FakeBackend {
               'complete': {'user_login_id': '4915'},
             });
           case 'POST /v1/networks/whatsapp/login/p1/cancel':
+          case 'POST /v1/networks/telegram/login/t1/cancel':
+            cancelled.add(path.split('/')[5]);
             return _json(200, {});
+          case 'GET /v1/networks/telegram/flows':
+            return _json(200, {
+              'flows': [
+                {'id': 'phone', 'name': 'Phone number', 'description': ''}
+              ]
+            });
+          case 'POST /v1/networks/telegram/login/start/phone':
+            return _json(200, {
+              'login_id': 't1',
+              'type': 'user_input',
+              'step_id': 'fi.mau.telegram.login.code',
+              'instructions': 'Enter the code Telegram sent you',
+              'user_input': {
+                'fields': [
+                  {'id': 'fi.mau.telegram.login.code', 'type': '2fa_code', 'name': 'Code'}
+                ]
+              },
+            });
+          case 'POST /v1/networks/telegram/login/t1/fi.mau.telegram.login.code/user_input':
+            final b = jsonDecode(body) as Map<String, dynamic>;
+            if (b['fi.mau.telegram.login.code'] != '12345') return _json(400, {'error': 'Invalid code'});
+            return _json(200, {
+              'login_id': 't1',
+              'type': 'complete',
+              'step_id': 'fi.mau.telegram.login.complete',
+              'complete': {'user_login_id': '888'},
+            });
           case 'DELETE /v1/networks/telegram/logins/777':
             return http.StreamedResponse(const Stream.empty(), 204);
           case 'GET /v1/messages':

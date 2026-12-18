@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:sieve_inbox/src/api.dart';
+import 'package:sieve_inbox/src/auth_challenge.dart';
 import 'package:sieve_inbox/src/config_store.dart';
 import 'package:sieve_inbox/src/controller.dart';
 import 'package:sieve_inbox/src/ui/home_screen.dart';
@@ -76,8 +77,11 @@ void main() {
     }));
     await tester.tap(find.byKey(SignInScreen.googleKey));
     await tester.pumpAndSettle();
-    expect(opened, 'https://s.example/v1/auth/google/start?client=app');
+    final start = Uri.parse(opened!);
+    expect(start.toString(), startsWith('https://s.example/v1/auth/google/start?client=app&challenge='));
     expect(done?.token, 'sess-g');
+    expect(challengeFor(fake.exchangeVerifier!), start.queryParameters['challenge'],
+        reason: 'the code is exchanged with the verifier whose hash started the sign-in');
   });
 
   testWidgets('sign-in pre-fills the server URL (web: the page origin), saved URL wins', (tester) async {
@@ -127,6 +131,27 @@ void main() {
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
     expect(find.text('Not connected'), findsNothing, reason: 'list refreshed after connecting');
+  });
+
+  testWidgets('accounts: a wrong code keeps the form, with the error', (tester) async {
+    final fake = FakeBackend();
+    await home(tester, fake);
+    await tester.tap(find.text('Accounts'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('connect-telegram')));
+    await tester.pumpAndSettle();
+    const field = Key('field-fi.mau.telegram.login.code');
+    await tester.enterText(find.byKey(field), '000');
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('Invalid code'), findsOneWidget);
+    expect(find.byKey(field), findsOneWidget, reason: 'the same step stays, so Telegram does not send a new code');
+    expect(fake.cancelled, isEmpty);
+
+    await tester.enterText(find.byKey(field), '12345');
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('Telegram is connected'), findsOneWidget);
   });
 
   testWidgets('contacts: block a whole chat', (tester) async {

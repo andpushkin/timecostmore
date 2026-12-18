@@ -26,6 +26,10 @@ class _LoginFlowScreenState extends State<LoginFlowScreen> {
   bool _busy = false;
   String? _error;
 
+  /// A rejected answer (e.g. a wrong code): shown on the form, which stays, so the user can try again
+  /// without starting over (Telegram would send a new code, and soon ask to wait).
+  String? _inputError;
+
   String get _net => widget.network.network;
 
   @override
@@ -84,7 +88,10 @@ class _LoginFlowScreenState extends State<LoginFlowScreen> {
     _fields
       ..clear()
       ..addEntries(step.fields.map((f) => MapEntry(f.id, TextEditingController(text: f.defaultValue ?? ''))));
-    setState(() => _step = step);
+    setState(() {
+      _step = step;
+      _inputError = null;
+    });
     if (step.type == 'display_and_wait') _wait(step);
   }
 
@@ -112,10 +119,25 @@ class _LoginFlowScreenState extends State<LoginFlowScreen> {
   void _submit(LoginStep step) {
     if (!_form.currentState!.validate()) return;
     final values = {for (final e in _fields.entries) e.key: e.value.text.trim()};
-    _call(() async {
+    _answer(step, values);
+  }
+
+  Future<void> _answer(LoginStep step, Map<String, String> values) async {
+    setState(() {
+      _busy = true;
+      _inputError = null;
+    });
+    try {
       final next = await widget.api.submitStep(_net, step, 'user_input', values);
       if (mounted) _show(next);
-    });
+    } on ApiException catch (e) {
+      _inputError = e.message;
+    } on TimeoutException {
+      _inputError = 'The server took too long to answer; try again';
+    } catch (e) {
+      _inputError = 'Could not reach the server ($e)';
+    }
+    if (mounted) setState(() => _busy = false);
   }
 
   void _restart() {
@@ -184,7 +206,13 @@ class _LoginFlowScreenState extends State<LoginFlowScreen> {
               for (final f in step.fields) ...[_field(f, step), const SizedBox(height: 16)],
             ]),
           ),
+          if (_inputError != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Text(_inputError!, style: TextStyle(color: theme.colorScheme.error)),
+            ),
           FilledButton(onPressed: _busy ? null : () => _submit(step), child: const Text('Continue')),
+          TextButton(onPressed: _busy ? null : _restart, child: const Text('Start over')),
           if (_busy) const Padding(padding: EdgeInsets.only(top: 16), child: Center(child: CircularProgressIndicator())),
         ];
       case 'display_and_wait':

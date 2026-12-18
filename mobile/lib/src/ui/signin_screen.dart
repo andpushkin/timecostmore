@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../api.dart';
+import '../auth_challenge.dart';
 import '../config_store.dart';
 import '../models.dart';
 import '../platform.dart' as platform;
@@ -112,9 +113,11 @@ class _SignInScreenState extends State<SignInScreen> {
     _run((api) async {
       final p = await api.providers();
       if (!p.google) throw const SignInError('Google sign-in is not enabled on this server');
-      final code = await (widget.googleSignIn ?? platform.googleSignIn)(api.googleStartUrl(platform.googleClient));
+      final verifier = newVerifier();
+      final start = api.googleStartUrl(platform.googleClient, challengeFor(verifier));
+      final code = await (widget.googleSignIn ?? (url) => platform.googleSignIn(url, verifier))(start);
       if (code == null) return null;
-      return api.exchangeCode(code);
+      return api.exchangeCode(code, verifier);
     });
   }
 
