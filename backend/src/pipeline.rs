@@ -25,6 +25,15 @@ impl Pipeline {
         self.tx.subscribe()
     }
 
+    /// Owner override: show a hidden message and push it to live clients.
+    pub fn show(&self, id: i64) -> anyhow::Result<Option<StoredMessage>> {
+        let m = self.store.show_message(id)?;
+        if let Some(m) = &m {
+            let _ = self.tx.send(m.clone());
+        }
+        Ok(m)
+    }
+
     /// Processes up to `concurrency` messages at once; results are in input order.
     pub async fn process_many(&self, msgs: Vec<IncomingMessage>, concurrency: usize) -> Vec<anyhow::Result<Outcome>> {
         use futures::StreamExt;

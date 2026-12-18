@@ -193,6 +193,16 @@ impl Store {
         touch_sender(&self.lock(), m, blocked)
     }
 
+    /// Moves a message to the inbox (owner overrode the AI). None if no such message.
+    pub fn show_message(&self, id: i64) -> anyhow::Result<Option<StoredMessage>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.lock();
+        conn.execute("UPDATE messages SET verdict = 'shown' WHERE id = ?1", [id])?;
+        Ok(conn
+            .query_row(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"), [id], row_to_message)
+            .optional()?)
+    }
+
     /// Newest first; `before` is an exclusive upper bound on id.
     pub fn list_messages(&self, view: Verdict, before: Option<i64>, limit: u32) -> anyhow::Result<Vec<StoredMessage>> {
         let conn = self.lock();

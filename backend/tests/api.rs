@@ -158,3 +158,24 @@ async fn stream_delivers_shown_messages() {
     assert!(text.starts_with("event: message\n"), "{text}");
     assert!(text.contains("\"text\":\"live!\""), "{text}");
 }
+
+#[tokio::test]
+async fn show_moves_hidden_message_to_inbox_and_pushes_it() {
+    let (app, _, pipeline) = app_with(Policy::Ai); // Fixed classifier hides everything
+    call(&app, req("POST", "/v1/ingest", Some(INGEST), Some(incoming("e1", "shop", "SALE")))).await;
+    let (_, v) = call(&app, req("GET", "/v1/messages?view=hidden", Some(API), None)).await;
+    let id = v[0]["id"].as_i64().unwrap();
+    let mut rx = pipeline.subscribe();
+
+    let (s, v) = call(&app, req("POST", &format!("/v1/messages/{id}/show"), Some(API), None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["verdict"], "shown");
+    assert_eq!(rx.try_recv().unwrap().id, id, "pushed to live clients");
+    let (_, v) = call(&app, req("GET", "/v1/messages", Some(API), None)).await;
+    assert_eq!(v[0]["id"], id);
+    let (_, v) = call(&app, req("GET", "/v1/messages?view=hidden", Some(API), None)).await;
+    assert_eq!(v.as_array().unwrap().len(), 0);
+
+    assert_eq!(call(&app, req("POST", "/v1/messages/999/show", Some(API), None)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, req("POST", &format!("/v1/messages/{id}/show"), None, None)).await.0, StatusCode::UNAUTHORIZED);
+}

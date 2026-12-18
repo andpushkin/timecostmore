@@ -3,7 +3,7 @@
 use crate::model::*;
 use crate::pipeline::Pipeline;
 use crate::store::Store;
-use axum::extract::{Query, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -29,6 +29,7 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     let owner = Router::new()
         .route("/v1/messages", get(list_messages))
+        .route("/v1/messages/{id}/show", post(show_message))
         .route("/v1/stream", get(stream))
         .route("/v1/senders", get(list_senders))
         .route("/v1/rules", get(list_rules).put(put_rule).delete(delete_rule))
@@ -115,6 +116,10 @@ async fn list_messages(State(s): State<AppState>, Query(q): Query<ListQuery>) ->
     };
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     Ok(Json(s.store.list_messages(view, q.before, limit)?))
+}
+
+async fn show_message(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<StoredMessage>> {
+    s.pipeline.show(id)?.map(Json).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such message".into()))
 }
 
 async fn stream(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
