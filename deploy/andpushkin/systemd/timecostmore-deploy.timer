@@ -1,10 +1,10 @@
 [Unit]
-Description=Check GitHub for a new timecostmore main every minute
+Description=Fallback: check GitHub for a new timecostmore main every 10 minutes
 
 [Timer]
 OnBootSec=2min
 OnActiveSec=10s
-OnUnitInactiveSec=1min
+OnUnitInactiveSec=10min
 
 [Install]
 WantedBy=timers.target

@@ -1,0 +1,31 @@
+name: Deploy
+
+# Tells the andpushkin.com server to pull main and build it. The build runs on the server
+# (deploy/andpushkin/autodeploy.sh), so this job takes seconds of Actions time.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deploy
+  cancel-in-progress: true
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Start the deploy on the server
+        env:
+          # Accepted by the server only for one forced command: starting timecostmore-deploy.service.
+          DEPLOY_TRIGGER_KEY: ${{ secrets.DEPLOY_TRIGGER_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_TRIGGER_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          echo 'ssh.andpushkin.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG0xwd1fvo5CSlmPE1n1XioK9JYa96/cFYz+cdwvhJTc' > ~/.ssh/known_hosts
+          ssh -o BatchMode=yes ubuntu@ssh.andpushkin.com
+          echo "Deploy started; follow it on the server: journalctl -u timecostmore-deploy -f"

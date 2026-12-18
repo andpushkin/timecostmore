@@ -1,7 +1,8 @@
 #!/bin/sh
-# Builds and deploys timecostmore on this server when `main` on GitHub moves. A systemd timer runs it every minute
-# (install.sh sets that up); one run at a time. Logs: journalctl -u timecostmore-deploy
-#   ~/timecostmore/src        git checkout (read-only deploy key)
+# Builds and deploys timecostmore on this server when `main` on GitHub moves. The GitHub "Deploy" workflow starts it
+# on every push (systemd service timecostmore-deploy, one run at a time); a timer also checks every 10 minutes.
+# Logs: journalctl -u timecostmore-deploy
+#   ~/timecostmore/src        git checkout (GitHub token in ~/.netrc)
 #   ~/timecostmore            compose project, copied from src/deploy/andpushkin; data/ and .env stay
 #   ~/timecostmore/.deployed  commit that is live; .failed: commit whose build failed (not retried until main moves)
 set -eu
@@ -9,6 +10,8 @@ APP=$HOME/timecostmore
 SRC=$APP/src
 BACKEND_URL=https://timecostmorebackend.andpushkin.com
 
+# Loops until main stops moving, so a push made during a build is deployed right after it.
+while :; do
 cd "$SRC"
 git fetch -q origin main
 NEW=$(git rev-parse origin/main)
@@ -40,3 +43,4 @@ docker image prune -f >/dev/null
 sleep 5
 curl -fsS --retry 6 --retry-delay 5 --retry-all-errors "$BACKEND_URL/healthz" >/dev/null
 echo "deployed $NEW"
+done

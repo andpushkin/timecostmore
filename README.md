@@ -54,7 +54,8 @@ To run any Flutter command without installing Flutter: `mobile/flutterw flutter 
 ### CI (GitHub Actions)
 
 `.github/workflows/ci.yml` runs only when started by hand (Actions → CI → Run workflow), so this private project
-spends no Actions minutes on pushes; the server builds and deploys itself (see "Deploy to andpushkin.com"):
+spends almost no Actions minutes: on a push only the seconds-long `Deploy` trigger runs, and the server builds
+(see "Deploy to andpushkin.com"). The manual CI:
 
 | Job | What |
 |---|---|
@@ -180,13 +181,16 @@ and the web app (nginx, built with `SIEVE_SERVER` = the backend address; the bac
 it). Caddy and TLS come from the `andpushkin` repo, whose `caddy/Caddyfile` routes both names to these containers over
 its Docker network.
 
-- **Deploy**: push to `main`. Within a minute the server notices (systemd timer `timecostmore-deploy`), builds both
-  images itself (no GitHub Actions minutes; the first build takes a while on 1 GB, later ones reuse the build cache),
-  runs `setup.sh` and checks `/healthz`. A commit that fails to build isn't retried; the previous one keeps serving.
-  Log: `journalctl -u timecostmore-deploy -f` on the server. Live commit: `~/timecostmore/.deployed`.
-- **One-time install** (already done on ssh.andpushkin.com): copy `deploy/andpushkin/install.sh` to the server and run
-  it; it makes a read-only deploy key (add it under the repo's Settings → Deploy keys), clones into
-  `~/timecostmore/src` and enables the timer.
+- **Deploy**: push to `main`. The GitHub workflow `Deploy` (`.github/workflows/deploy.yml`, a few seconds of
+  Actions time) makes one SSH call that starts `timecostmore-deploy.service` on the server; the server pulls `main`
+  with the GitHub token in its `~/.netrc`, builds both images itself (the first build takes a while on 1 GB; later
+  ones reuse the build cache), runs `setup.sh` and checks `/healthz`. A failed build isn't retried until `main`
+  moves; the previous version keeps serving. A timer also checks every 10 minutes, in case a push event is lost.
+  Log: `journalctl -u timecostmore-deploy -f` on the server; live commit: `~/timecostmore/.deployed`.
+- **Trigger key**: secret `DEPLOY_TRIGGER_KEY`; its public half is in the server's `~/.ssh/authorized_keys` with
+  `command="sudo systemctl start --no-block timecostmore-deploy.service",restrict`, so it can do nothing else.
+- **One-time install** (done on ssh.andpushkin.com): put a GitHub token in the server's `~/.netrc`, copy
+  `deploy/andpushkin/install.sh` there and run it (clones into `~/timecostmore/src`, installs the service and timer).
 - **Secrets** are generated on the server on first deploy and stay in `~/timecostmore/.env` (mode 600). The AI filter
   needs `ANTHROPIC_API_KEY`: add it to that file and run `docker compose up -d sieve` in `~/timecostmore`.
 - **Settings**: `docker compose exec sieve sieve config show|set …` in `~/timecostmore`.
