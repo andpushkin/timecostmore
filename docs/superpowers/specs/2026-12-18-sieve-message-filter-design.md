@@ -128,6 +128,7 @@ noisy person inside an allowed group, or allow their partner everywhere. Blockin
 
 ### HTTP API (v1)
 All under bearer auth (`SIEVE_API_TOKEN`); ingest has its own token (`SIEVE_INGEST_TOKEN`) so a phone forwarder can't read the inbox.
+*(Superseded by §9: per-account session tokens and forwarder tokens.)*
 
 | Method & path | Purpose |
 |---|---|
@@ -142,6 +143,7 @@ All under bearer auth (`SIEVE_API_TOKEN`); ingest has its own token (`SIEVE_INGE
 ### Config
 `sieve.toml` (listen addr, db path, AI model, Matrix homeserver/user, prefix map, retention) + env for secrets:
 `SIEVE_API_TOKEN`, `SIEVE_INGEST_TOKEN`, `ANTHROPIC_API_KEY`, `SIEVE_MATRIX_ACCESS_TOKEN`.
+*(Superseded by §9: `ANTHROPIC_API_KEY`, `SIEVE_GOOGLE_CLIENT_SECRET`, `SIEVE_MATRIX_REGISTRATION_TOKEN`, `SIEVE_BRIDGE_SECRET`.)*
 
 ### Deployment
 `docker-compose` with tuwunel + chosen bridges + sieve; Caddy for TLS. Sieve itself: one static-ish binary.
@@ -227,8 +229,8 @@ is a call that can be revisited):
 
 ### Connecting WhatsApp and Telegram
 - Every Sieve account gets its own Matrix user on the private Tuwunel server, created by Sieve through normal
-  registration with a registration token (`SIEVE_MATRIX_REGISTRATION_TOKEN`), lazily when the account first opens
-  "Connected accounts". Sieve runs one `/sync` loop per such account (same connector as before, account-scoped).
+  registration with a registration token (`SIEVE_MATRIX_REGISTRATION_TOKEN`), the first time the app loads the
+  account's networks (on first app load). Sieve runs one `/sync` loop per such account (same connector as before, account-scoped).
 - Logins go through each bridge's **provisioning API v3** (mautrix bridgev2: mautrix-whatsapp and the Go
   mautrix-telegram), authenticated with one shared secret (`SIEVE_BRIDGE_SECRET`, ≥16 chars, set as
   `provisioning.shared_secret` in every bridge) and `?user_id=<the account's Matrix user>`. The Matrix user id is

@@ -5,6 +5,9 @@
 A self-hosted backend that collects your messages from WhatsApp, Telegram, Signal, Instagram and others,
 filters them per contact, and serves them to your own app: Android, iOS and web, all built from one Flutter codebase.
 
+People create an account (email and password, or Google), connect their WhatsApp and Telegram from the app, and choose
+per person or per chat/channel what happens to its messages. Each account sees only its own messages and rules.
+
 | Policy  | What happens |
 |---------|--------------|
 | `allow` | shown immediately |
@@ -25,7 +28,8 @@ Android notification forwarder, scripts ─────────────�
 
 - **WhatsApp has no official API for personal accounts.** The bridge logs in as a linked device (QR code),
   which is against WhatsApp's ToS; read-only use is low-risk but not risk-free.
-- Telegram's user API is official (bring your own `api_id`).
+- Telegram's user API is official; the bridge brings its own `api_id`.
+- Only messages that arrive after an account connects are filtered; older history is not imported.
 - Bridges must have Matrix-side encryption **off** (the mautrix default); sieve skips encrypted events.
 
 ## Build (Docker only)
@@ -70,18 +74,31 @@ WhatsApp, Telegram and Signal messages, AI decisions with reasons, and a new sim
 cp backend/sieve.example.toml sieve.toml   # remove [matrix] to use HTTP ingest only; set listen = "0.0.0.0:8787",
                                            # and web_root = "/srv/web" to serve the web app at http://localhost:8787/
 docker run --rm -p 8787:8787 -v $PWD/sieve.toml:/config/sieve.toml:ro -v sieve-data:/data \
-  -e SIEVE_API_TOKEN=$(openssl rand -hex 32) -e SIEVE_INGEST_TOKEN=$(openssl rand -hex 32) \
   -e ANTHROPIC_API_KEY=... sieve:latest      # without the key, `ai` senders are shown unfiltered
 ```
+
+Open the app (or `http://localhost:8787/`) and create an account. Without `[matrix]` and `[[bridges]]`, messages
+come in only through `POST /v1/ingest` with a forwarder token (Settings → New forwarder token).
+
+A database from the earlier single-user version is refused at startup ("move it aside"): its data has no account to
+belong to.
 
 The backend uses about 7 MB of RAM when idle.
 
 ## Mobile app (Android now, iOS later; same code as the web app)
 
-`mobile/` is a Flutter app, so one Dart codebase serves both Android and iOS. Its tabs: **Inbox** (live),
-**Hidden** (AI-filtered, with the AI's reason and an "Always show this sender" button), **Contacts** (set
-Default/Allow/AI/Block per sender), and **Settings** (default policy, AI instructions, server). The token is stored in
-Android Keystore or iOS Keychain. HTTPS is required, except for `localhost` and the emulator host `10.0.2.2`.
+`mobile/` is a Flutter app, so one Dart codebase serves both Android and iOS. It opens on **sign in**: server
+address, email and password (or **Create an account**), **Continue with Google**, or **Try the demo**. Then its tabs:
+
+- **Inbox** (live) and **Hidden** (AI-filtered, with the AI's reason and an "Always show this sender" button).
+- **Contacts**: **People** and **Chats** (groups and channels), each set to Default/Allow/AI/Block. A person's rule
+  wins over their chat's rule.
+- **Accounts**: connect WhatsApp (QR code or pairing code) and Telegram (phone number, code, 2FA password, or QR) and
+  disconnect them. A new account opens here.
+- **Settings**: default policy, AI instructions, forwarder token, sign out.
+
+The session token is stored in Android Keystore or iOS Keychain. HTTPS is required, except for `localhost` and the
+emulator host `10.0.2.2`. Google sign-in opens a browser tab and returns to the app via `app.sieve.inbox://auth`.
 
 **iOS:** Apple's tools run only on macOS, so the iOS build can't run in Docker. On a Mac with Xcode,
 run `cd mobile && flutter build ipa`, or use a macOS CI runner. No code changes are needed.
@@ -92,7 +109,7 @@ The web app is the same Flutter code as the phone apps (`mobile/lib`), compiled 
 in `mobile/lib/src/platform_web.dart`: HTTP goes through `fetch()` so the live stream works, and the server address
 defaults to the page's own origin. The backend serves it when `web_root` is set: the Docker image ships it at
 `/srv/web`, so add `web_root = "/srv/web"` to `sieve.toml`. It then lives at `/` on the same origin as the API (no CORS).
-Unknown page paths return the app; unknown `/v1/*` paths stay 404. The browser keeps the token in local storage
+Unknown page paths return the app; unknown `/v1/*` paths stay 404. The browser keeps the session token in local storage
 (encrypted, but readable by anything running on that origin), so serve it only over HTTPS on a host you control.
 
 `dist/web` (or `sieve-web.zip` from the release) also works on any static host. There, use **Try the demo**, or enter the
@@ -100,30 +117,66 @@ server URL. A server on another origin would need CORS, which sieve does not ena
 
 ## Deploy with bridges
 
-1. `cd deploy`, create `.env` (see the header of `docker-compose.yml`) and `sieve.toml`
-   (copy `backend/sieve.example.toml`; set `[matrix] homeserver = "http://tuwunel:8008"`, `listen = "0.0.0.0:8787"`, `db_path = "/data/sieve.db"`,
-   and `web_root = "/srv/web"` for the web app).
-2. `docker compose up -d tuwunel`, create your Matrix user, and get its access token → `SIEVE_MATRIX_ACCESS_TOKEN`.
-3. Start each bridge once to generate `bridges/<name>/config.yaml`, set the homeserver address/domain, then
-   register its `registration.yaml` with Tuwunel (admin room: `!admin appservices register` with the YAML).
-   Follow each bridge's current docs at docs.mau.fi; they are the source of truth.
-4. `docker compose up -d`, then DM the bridge bot (`@whatsappbot:<server>`), send `login`, and scan the QR code with WhatsApp.
-   For Telegram, `login` and enter your phone code.
-5. Put TLS in front of port 8787 (Caddy: `sieve.example.com { reverse_proxy 127.0.0.1:8787 }`). The web app is then at
-   `https://sieve.example.com/`.
+1. `cd deploy`, create `.env` (see the header of `docker-compose.yml`) and `sieve.toml` (copy
+   `backend/sieve.example.toml`; set `listen = "0.0.0.0:8787"`, `db_path = "/data/sieve.db"` and `public_url`).
+2. Start each bridge once (`docker compose up mautrix-whatsapp`, then the same for `mautrix-telegram`) to generate
+   `bridges/<name>/config.yaml`, then edit it:
+   ```yaml
+   homeserver:
+     address: http://tuwunel:8008
+     domain: example.com          # = SERVER_NAME
+   appservice:
+     address: http://mautrix-whatsapp:29318   # telegram: http://mautrix-telegram:29317
+     hostname: 0.0.0.0
+   bridge:
+     permissions:
+       "example.com": user        # sieve's per-account Matrix users live here
+   provisioning:
+     shared_secret: <SIEVE_BRIDGE_SECRET>
+   ```
+   Keep encryption off (the default). Register each `registration.yaml` with Tuwunel (admin room:
+   `!admin appservices register` with the YAML). docs.mau.fi is the source of truth for bridge settings.
+3. `docker compose up -d`.
+4. Put TLS in front of port 8787. Waiting for a QR scan holds a request open for up to about two minutes, so allow
+   that: Caddy needs nothing extra (`sieve.example.com { reverse_proxy 127.0.0.1:8787 }`); for nginx set
+   `proxy_read_timeout 180s; proxy_buffering off;`. The web app is then at `https://sieve.example.com/`.
+5. Everyone signs in and connects their own WhatsApp/Telegram from **Accounts**. Sieve creates a private Matrix user
+   for each account on first use and logs it in to the bridges through their provisioning API; nobody needs a
+   Matrix client.
+
+### Google sign-in
+
+In Google Cloud Console, create an OAuth client of type **Web application** with the redirect URI
+`{public_url}/v1/auth/google/callback`. Put its client ID in `[auth.google] client_id` and its secret in
+`SIEVE_GOOGLE_CLIENT_SECRET`. The same client serves the web app and the phone apps. An email that already has a
+password account can't sign in with Google (so nobody can take over an account by registering its address with
+Google first); there's no email verification for password accounts, so set `registration = false` once everyone is in.
 
 ## API (for the mobile app)
 
-All `/v1/*` endpoints need `Authorization: Bearer $SIEVE_API_TOKEN`, except `/v1/ingest`, which needs `$SIEVE_INGEST_TOKEN`.
+`/v1/*` endpoints need `Authorization: Bearer <session token>` from sign-in, except the sign-in endpoints themselves
+and `/v1/ingest`, which takes the account's forwarder token instead.
 
 | Endpoint | |
 |---|---|
+| `GET /v1/auth/providers` | `{"registration":true,"google":false}` |
+| `POST /v1/auth/register` | `{"email","password","name?"}` → `{"token","account"}`; password 10+ characters |
+| `POST /v1/auth/login` | `{"email","password"}` → `{"token","account"}`; 10 failures per 15 min lock the email |
+| `GET /v1/auth/google/start?client=web\|app` | redirects to Google; comes back with a one-time code |
+| `POST /v1/auth/exchange` | `{"code"}` → `{"token","account"}` |
+| `POST /v1/auth/logout`, `GET /v1/me` | end this session; who am I |
+| `POST /v1/ingest-token` | new forwarder token (the old one stops working) |
 | `GET /v1/messages?view=inbox\|hidden&before=<id>&limit=50` | newest first; page with `before` = last id |
-| `POST /v1/messages/{id}/show` | move a hidden message to the inbox (owner overrides the AI) |
+| `POST /v1/messages/{id}/show` | move a hidden message to the inbox (overrides the AI) |
 | `GET /v1/stream` | Server-Sent Events: `event: message`, data = message JSON (shown ones only) |
-| `GET /v1/senders` | everyone seen, with `message_count` / `blocked_count`, so you can assign policies |
+| `GET /v1/senders`, `GET /v1/chats` | everyone and every chat seen, so you can assign policies |
 | `GET/PUT/DELETE /v1/rules` | `{"scope":"sender"\|"chat","network":"whatsapp","key":"<sender_id or chat_id>","policy":"allow"\|"ai"\|"block"}` |
 | `GET/PUT /v1/settings` | `{"default_policy":"ai","ai_instructions":"Only show things that need my action today"}` |
+| `GET /v1/networks` | bridges with `available` and this account's connected `logins` |
+| `GET /v1/networks/{net}/flows` | ways to connect (e.g. `qr`, `phone`) |
+| `POST /v1/networks/{net}/login/start/{flow}` | first step (mautrix provisioning v3 step JSON + `login_id`) |
+| `POST /v1/networks/{net}/login/{login_id}/{step_id}/user_input\|display_and_wait` | answer a step / wait for the next |
+| `POST /v1/networks/{net}/login/{login_id}/cancel`, `DELETE /v1/networks/{net}/logins/{id}` | abandon a sign-in; disconnect |
 | `POST /v1/ingest` | `{"network","external_id","chat_id","chat_name?","sender_id","sender_name?","text","sent_at"}` |
 | `GET /healthz` | no auth |
 

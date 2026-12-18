@@ -1,7 +1,11 @@
-# Sieve + Matrix hub. Start with: docker compose up -d   (see README.md for first-time bridge setup)
+# Sieve + Matrix hub + bridges. Start with: docker compose up -d   (see README.md, "Deploy with bridges")
 # Secrets live in deploy/.env (never commit it):
-#   SIEVE_API_TOKEN=... SIEVE_INGEST_TOKEN=... ANTHROPIC_API_KEY=... SIEVE_MATRIX_ACCESS_TOKEN=...
-#   SERVER_NAME=example.com
+#   SERVER_NAME=example.com                          Matrix server name (only used inside this hub)
+#   SIEVE_MATRIX_REGISTRATION_TOKEN=<random>         lets sieve create one Matrix user per account
+#   SIEVE_BRIDGE_SECRET=<random, 16+ chars>          = provisioning.shared_secret in every bridge's config.yaml
+#   ANTHROPIC_API_KEY=...                            optional: without it `ai` senders are shown unfiltered
+#   SIEVE_GOOGLE_CLIENT_SECRET=...                   only with [auth.google] in sieve.toml
+# e.g.  echo "SIEVE_BRIDGE_SECRET=$(openssl rand -hex 32)" >> .env
 services:
   tuwunel:
     image: ghcr.io/matrix-construct/tuwunel:latest
@@ -11,11 +15,14 @@ services:
       TUWUNEL_DATABASE_PATH: /var/lib/tuwunel
       TUWUNEL_ADDRESS: 0.0.0.0
       TUWUNEL_PORT: 8008
-      TUWUNEL_ALLOW_REGISTRATION: "false"
-      TUWUNEL_ALLOW_FEDERATION: "false"   # private hub: bridges + you only
+      # Registration needs the token, which only sieve has.
+      TUWUNEL_ALLOW_REGISTRATION: "true"
+      TUWUNEL_REGISTRATION_TOKEN: ${SIEVE_MATRIX_REGISTRATION_TOKEN}
+      TUWUNEL_ALLOW_FEDERATION: "false"   # private hub: bridges + sieve only
     volumes:
       - tuwunel:/var/lib/tuwunel
 
+  # bridgev2 bridges. Their provisioning API (used by sieve to log people in) is on the appservice port.
   mautrix-whatsapp:
     image: dock.mau.dev/mautrix/whatsapp:latest
     restart: unless-stopped
@@ -24,7 +31,7 @@ services:
       - ./bridges/whatsapp:/data   # config.yaml + registration.yaml generated on first run
 
   mautrix-telegram:
-    image: dock.mau.dev/mautrix/telegram:latest
+    image: dock.mau.dev/mautrix/telegram:latest   # must be the Go (bridgev2) bridge, v26.04 or newer
     restart: unless-stopped
     depends_on: [tuwunel]
     volumes:
@@ -35,7 +42,7 @@ services:
       context: ..                    # repo root: the image also bundles the web app from mobile/
       dockerfile: backend/Dockerfile
     restart: unless-stopped
-    depends_on: [tuwunel]
+    depends_on: [tuwunel, mautrix-whatsapp, mautrix-telegram]
     env_file: .env
     volumes:
       - ./sieve.toml:/config/sieve.toml:ro
