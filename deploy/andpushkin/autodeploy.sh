@@ -1,0 +1,42 @@
+#!/bin/sh
+# Builds and deploys timecostmore on this server when `main` on GitHub moves. A systemd timer runs it every minute
+# (install.sh sets that up); one run at a time. Logs: journalctl -u timecostmore-deploy
+#   ~/timecostmore/src        git checkout (read-only deploy key)
+#   ~/timecostmore            compose project, copied from src/deploy/andpushkin; data/ and .env stay
+#   ~/timecostmore/.deployed  commit that is live; .failed: commit whose build failed (not retried until main moves)
+set -eu
+APP=$HOME/timecostmore
+SRC=$APP/src
+BACKEND_URL=https://timecostmorebackend.andpushkin.com
+
+cd "$SRC"
+git fetch -q origin main
+NEW=$(git rev-parse origin/main)
+[ "$NEW" = "$(cat "$APP/.deployed" 2>/dev/null)" ] && exit 0
+[ "$NEW" = "$(cat "$APP/.failed" 2>/dev/null)" ] && exit 0
+
+echo "deploying $NEW"
+git checkout -q --force --detach "$NEW"
+if ! { docker build -q -f backend/Dockerfile -t "timecostmore-sieve:$NEW" . &&
+       docker build -q -f backend/Dockerfile --target web-site --build-arg SIEVE_SERVER=$BACKEND_URL \
+         -t "timecostmore-web:$NEW" . ; }; then
+  echo "$NEW" > "$APP/.failed"
+  echo "build of $NEW failed; still serving $(cat "$APP/.deployed" 2>/dev/null || echo nothing)"
+  exit 1
+fi
+docker tag "timecostmore-sieve:$NEW" timecostmore-sieve:latest
+docker tag "timecostmore-web:$NEW" timecostmore-web:latest
+
+rsync -a --delete --exclude /data --exclude /.env --exclude /src --exclude /.deployed --exclude /.failed \
+  deploy/andpushkin/ "$APP/"
+sh "$APP/setup.sh"
+echo "$NEW" > "$APP/.deployed"
+rm -f "$APP/.failed"
+
+# Keep only the live images; the build cache stays, so the next build compiles only what changed.
+docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^timecostmore-(sieve|web):' \
+  | grep -v -e ':latest$' -e ":$NEW$" | xargs -r docker rmi >/dev/null
+docker image prune -f >/dev/null
+sleep 5
+curl -fsS --retry 6 --retry-delay 5 --retry-all-errors "$BACKEND_URL/healthz" >/dev/null
+echo "deployed $NEW"

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub for a new timecostmore main every minute
+
+[Timer]
+OnBootSec=2min
+OnActiveSec=10s
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target

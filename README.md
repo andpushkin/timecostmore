@@ -53,7 +53,8 @@ To run any Flutter command without installing Flutter: `mobile/flutterw flutter 
 
 ### CI (GitHub Actions)
 
-`.github/workflows/ci.yml` runs on every push to `main`, on every PR, and on `v*` tags:
+`.github/workflows/ci.yml` runs only when started by hand (Actions → CI → Run workflow), so this private project
+spends no Actions minutes on pushes; the server builds and deploys itself (see "Deploy to andpushkin.com"):
 
 | Job | What |
 |---|---|
@@ -179,14 +180,15 @@ and the web app (nginx, built with `SIEVE_SERVER` = the backend address; the bac
 it). Caddy and TLS come from the `andpushkin` repo, whose `caddy/Caddyfile` routes both names to these containers over
 its Docker network.
 
-- **Deploy**: the CI job "Deploy to andpushkin.com" (runs on `main`) builds both images, ships them over SSH and runs
-  `setup.sh` on the server. It needs repository secrets `SSH_HOST` (`ssh.andpushkin.com`), `SSH_USER` (`ubuntu`),
-  `SSH_PRIVATE_KEY` (a deploy key whose public half is in the server's `~/.ssh/authorized_keys`) and
-  `SSH_KNOWN_HOSTS` (`ssh-keyscan -t ed25519 ssh.andpushkin.com`); without them it builds and skips the deploy. By
-  hand: the commands at the top of `deploy/andpushkin/deploy.sh`.
+- **Deploy**: push to `main`. Within a minute the server notices (systemd timer `timecostmore-deploy`), builds both
+  images itself (no GitHub Actions minutes; the first build takes a while on 1 GB, later ones reuse the build cache),
+  runs `setup.sh` and checks `/healthz`. A commit that fails to build isn't retried; the previous one keeps serving.
+  Log: `journalctl -u timecostmore-deploy -f` on the server. Live commit: `~/timecostmore/.deployed`.
+- **One-time install** (already done on ssh.andpushkin.com): copy `deploy/andpushkin/install.sh` to the server and run
+  it; it makes a read-only deploy key (add it under the repo's Settings → Deploy keys), clones into
+  `~/timecostmore/src` and enables the timer.
 - **Secrets** are generated on the server on first deploy and stay in `~/timecostmore/.env` (mode 600). The AI filter
-  needs `ANTHROPIC_API_KEY`: set it as a repository secret (CI writes it there) or add it to that file and run
-  `docker compose up -d sieve` in `~/timecostmore`.
+  needs `ANTHROPIC_API_KEY`: add it to that file and run `docker compose up -d sieve` in `~/timecostmore`.
 - **Settings**: `docker compose exec sieve sieve config show|set …` in `~/timecostmore`.
 - **Telegram** is not deployed yet: the bridge needs an API ID and hash from my.telegram.org. Add a
   `mautrix-telegram` service and its steps to `setup.sh` like WhatsApp's, and a `[[bridges]]` entry with

@@ -1,4 +1,4 @@
-# timecostmore on the andpushkin.com server. CI ships the images and runs setup.sh (see README, "Deploy to
+# timecostmore on the andpushkin.com server. autodeploy.sh builds the images here and runs setup.sh (see README, "Deploy to
 # andpushkin.com"). Caddy from the andpushkin repo serves, through its network andpushkin_default:
 #   https://timecostmore.andpushkin.com         → web (the Flutter web app)
 #   https://timecostmorebackend.andpushkin.com  → sieve (API for the web app and the phone apps)
@@ -30,7 +30,7 @@ services:
       - ./data/whatsapp:/data
 
   sieve:
-    image: timecostmore-sieve:latest   # built by CI and loaded here (the server is too small to compile Rust)
+    image: timecostmore-sieve:latest   # built on this server by autodeploy.sh
     restart: unless-stopped
     mem_limit: 192m
     depends_on: [tuwunel, mautrix-whatsapp]
