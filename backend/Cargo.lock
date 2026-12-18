@@ -1050,6 +1050,7 @@ dependencies = [
  "axum",
  "futures",
  "http-body-util",
+ "libc",
  "reqwest",
  "rusqlite",
  "serde",

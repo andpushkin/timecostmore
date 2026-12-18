@@ -40,7 +40,8 @@ fn sigterm_exits_cleanly_with_open_sse_stream() {
     assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"), "SSE stream open");
 
     let started = Instant::now();
-    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    // SAFETY: plain kill(2) on our own child process.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
