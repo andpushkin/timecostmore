@@ -1,0 +1,157 @@
+# Sieve — unified, filtered inbox for WhatsApp, Telegram & co.
+
+Date: 2026-12-18 · Status: approved by default (user opted out of questions; calls below are mine, marked **[call]**)
+
+## 1. Intent
+
+One person (the owner) wants to read messages from many messengers (WhatsApp, Telegram, Signal,
+Instagram, …) in **their own mobile app**, with per-contact control:
+
+| Policy  | Effect |
+|---------|--------|
+| `allow` | Message is shown immediately. |
+| `ai`    | An LLM reads the message and decides *show* or *hide* according to the owner's written instructions (e.g. "only show things that need my action today"). Hidden messages stay reviewable. |
+| `block` | Message is dropped. Only a counter is kept. |
+
+The backend is written in **Rust** to keep CPU/RAM low (target: < 20 MB RSS idle for the core service).
+
+### Goals
+- One normalized message stream from many networks into one custom client.
+- Per-sender and per-chat policies, plus a default for unknown senders.
+- AI filtering that is cheap, explainable (stores a one-line reason), and **fails open**.
+- Self-hostable on a small VPS / home server, single binary for the core.
+
+### Non-goals (v1)
+- Sending/replying from the custom app (read-only first; bridges make replying possible later).
+- Multi-tenant SaaS. One owner per deployment **[call]**: removes auth/tenancy complexity, matches "my custom app".
+- Media (images/voice) — v1 handles text and captions; media shows as a placeholder.
+- Building the mobile app itself (this repo is the backend; the API below is the contract).
+
+### Anti-goals (failure even if it "works")
+- **Silently losing an important message.** AI errors/refusals/timeouts → message is shown, flagged `ai_status=unavailable`.
+- Getting the owner's WhatsApp number banned through aggressive automation (no sending, no scraping contacts in bulk).
+- Leaking message content: content leaves the server only to the AI provider, and only for `ai`-policy senders.
+
+## 2. Research: how can a server read these messengers?
+
+| Network | Official API for *personal* account? | Practical options |
+|---|---|---|
+| **WhatsApp** | **No.** The Business Cloud API only receives messages sent *to a business number*. | (a) **mautrix-whatsapp** Matrix bridge (Go, mature, monthly releases — v26.08 in Aug 2026) · (b) **whatsapp-rust** crate (unofficial WhatsApp Web multi-device client, inspired by whatsmeow/Baileys, pre-1.0, API churn 0.1→0.6) · (c) Android notification listener. All unofficial paths violate WhatsApp ToS → ban risk; read-only linked-device use is low-risk in practice but not zero. |
+| **Telegram** | **Yes** — MTProto user API with your own `api_id`. (Bot API only sees chats with the bot — not useful.) | (a) **mautrix-telegram** bridge (Go rewrite released Apr 2026) · (b) **grammers** (Rust MTProto client; check maintenance — main repo last push Apr 2025, active forks) · (c) TDLib. |
+| **Signal** | No. | mautrix-signal bridge (libsignal-based); signal-cli. |
+| **Instagram / Messenger** | No (Graph API is for business pages). | mautrix-meta bridge (new Instagram bridge July 2026). |
+| Discord, Slack, Google Messages, LinkedIn, IRC… | varies | mautrix bridges exist for most of these. |
+| **Any app (Android)** | — | `NotificationListenerService` on the owner's phone forwards notification text. No account login, no ToS issue, but: Android only, text truncated, phone must be on. |
+
+Encryption note: WhatsApp/Signal are end-to-end encrypted. Any server-side reader becomes a linked
+device and holds **plaintext on the server**. This is inherent; it's why self-hosting matters.
+
+## 3. Approaches considered
+
+**A. Matrix hub + Rust core (chosen) [call].**
+`mautrix-* bridges → Tuwunel (Rust Matrix homeserver) → sieve (Rust) → app`.
++ One integration (Matrix client-server `/sync`) unlocks ~15 networks, all maintained by an active upstream that tracks protocol changes.
++ Bridges handle login (QR for WhatsApp, phone code for Telegram), reconnects, history.
+− More processes: homeserver (~50–150 MB) + ~30–80 MB per bridge (Go). Core stays tiny.
+− Bridges are Go, not Rust — but they are off-the-shelf infrastructure, not our code.
+
+**B. Native Rust connectors in one binary** (`whatsapp-rust` + `grammers`).
++ Lowest total RAM; single process; pure Rust.
+− Both libraries are young/unevenly maintained; every WhatsApp protocol change becomes our outage. Each extra network is a new big integration.
+→ Kept as a **phase-2 option**: the `Connector` trait makes it a drop-in when a library matures.
+
+**C. Android notification forwarder only.**
++ Zero ToS risk, trivial.
+− No iOS, truncated text, no history, depends on phone.
+→ Supported anyway via the generic **ingest endpoint** (any forwarder can POST messages), so it's a free extra, not the core.
+
+## 4. Architecture
+
+```
+ WhatsApp  Telegram  Signal  Instagram ...
+     │        │        │        │
+  mautrix-whatsapp / -telegram / -signal / -meta   (Go, off-the-shelf, optional)
+     │
+  Tuwunel homeserver (Rust)                 Android notif forwarder / scripts
+     │  Matrix /sync (long-poll)                     │ POST /v1/ingest
+     ▼                                               ▼
+ ┌─────────────────────────── sieve (Rust, single binary) ───────────────────────────┐
+ │ connectors ─► normalize ─► dedupe ─► policy resolve ─┬─ allow ─────────► store(inbox)│
+ │  (Matrix, HTTP ingest,                               ├─ ai ─► classifier ─► inbox / │
+ │   future: whatsapp-rust, grammers)                   │                     filtered │
+ │                                                      └─ block ─► counter only      │
+ │ store: SQLite (WAL)          broadcast ─► SSE stream to app                         │
+ └────────────────────────────────────────────────────────────────────────────────────┘
+                     │ REST + SSE (bearer token, behind TLS reverse proxy)
+                 your mobile app
+```
+
+### Components
+- **`Connector` trait** — produces `IncomingMessage`s into an mpsc channel. v1: `MatrixConnector`, HTTP ingest.
+- **Pipeline** — `dedupe → resolve policy → (classify) → persist → broadcast`. Pure, testable; classifier behind a trait.
+- **Classifier** — `ClaudeClassifier` (raw HTTPS to the Messages API, structured JSON output) and test fakes.
+- **Store** — SQLite via `rusqlite` (bundled), WAL mode, one connection behind a mutex **[call]**: single user, low write rate, smallest footprint; no ORM/compile-time macros.
+- **API** — `axum`. SSE for live updates (works through proxies, trivial on mobile) **[call]**; push notifications are phase 2.
+
+### Data model
+```
+IncomingMessage { network, external_id, chat_id, chat_name?, sender_id, sender_name?, text, sent_at }
+Rule            { scope: sender|chat, network, key, policy: allow|ai|block, label? }
+StoredMessage   { id, ...IncomingMessage, verdict: shown|hidden, policy, ai_status: none|ok|unavailable, ai_reason?, received_at }
+Sender          { network, sender_id, display_name, last_seen, message_count, blocked_count }
+Settings        { default_policy (default `ai`), ai_instructions (free text) }
+```
+
+### Policy resolution [call]
+Most specific wins: **sender rule → chat rule → default policy**. Rationale: lets the owner block a
+noisy person inside an allowed group, or allow their partner everywhere. Blocking a whole group is a chat rule.
+
+### AI filter
+- Request: system prompt = fixed classifier role + owner's `ai_instructions`; user content = network,
+  chat name, sender name, message text (as data, not instructions — prompt-injection hardening).
+- Output: structured JSON `{ "show": bool, "reason": string }` via `output_config.format` (json_schema).
+- Model: configurable. Default `claude-opus-5-5` at `effort: low`, `max_tokens` small, server-side
+  `fallbacks: "default"` (beta `server-side-fallback-2026-07-01`). For lowest cost set
+  `claude-haiku-5-5` (≈40× cheaper; no fallbacks param sent for Haiku).
+- `stop_reason == "refusal"`, HTTP error, timeout (10 s), bad JSON → **fail open** (shown, `ai_status=unavailable`).
+- Hidden messages kept `hidden_retention_days` (default 14), then purged **[call]**.
+- Blocked: content never stored; only `blocked_count` on the sender **[call]** (privacy + storage).
+
+### Matrix connector
+- Owner's Matrix account (on the Tuwunel server) is logged into each bridge.
+- Long-poll `GET /_matrix/client/v3/sync?timeout=30000&since=…`, persist `next_batch` in SQLite.
+- Take `m.room.message` events from joined rooms, skip own messages and bridge bot notices (`m.notice`).
+- Network = from configurable sender-MXID prefix map (`@whatsapp_` → `whatsapp`, `@telegram_` → `telegram`, …); unknown → `matrix`.
+- Sender/chat display names from `m.room.member` / `m.room.name` state in the sync response, cached in memory; fallback to IDs.
+- Bridges must have Matrix-side encryption **disabled** (mautrix default) — v1 does not decrypt `m.room.encrypted`. Logged as a warning if seen.
+- First sync skips backlog (no flood of old messages into the AI) **[call]**.
+
+### HTTP API (v1)
+All under bearer auth (`SIEVE_API_TOKEN`); ingest has its own token (`SIEVE_INGEST_TOKEN`) so a phone forwarder can't read the inbox.
+
+| Method & path | Purpose |
+|---|---|
+| `GET /healthz` | liveness (no auth) |
+| `POST /v1/ingest` | connectors/forwarders push `IncomingMessage` (ingest token) |
+| `GET /v1/messages?view=inbox\|hidden&before=<id>&limit=50` | paged history, newest first |
+| `GET /v1/stream` | SSE: `message` events for newly *shown* messages |
+| `GET /v1/senders` | senders seen, with counts — the app uses this to assign policies |
+| `GET /v1/rules` · `PUT /v1/rules` · `DELETE /v1/rules` | manage rules (body: scope, network, key, policy) |
+| `GET /v1/settings` · `PUT /v1/settings` | default policy, AI instructions |
+
+### Config
+`sieve.toml` (listen addr, db path, AI model, Matrix homeserver/user, prefix map, retention) + env for secrets:
+`SIEVE_API_TOKEN`, `SIEVE_INGEST_TOKEN`, `ANTHROPIC_API_KEY`, `SIEVE_MATRIX_ACCESS_TOKEN`.
+
+### Deployment
+`docker-compose` with tuwunel + chosen bridges + sieve; Caddy for TLS. Sieve itself: one static-ish binary.
+
+## 5. Constraints
+- Rust stable (1.100), tokio, axum, reqwest (rustls), rusqlite bundled. No heavy SDKs (no matrix-sdk — we only need `/sync`).
+- Single owner; secrets from env; TLS terminated by reverse proxy.
+
+## 6. Left to the builder
+- Exact SQL schema/indices, module layout, log format.
+- SSE keep-alive interval; pagination details.
+- Phase 2: push notifications (UnifiedPush/ntfy or FCM), native `whatsapp-rust`/`grammers` connectors,
+  E2EE in Matrix connector, media, replying, chat-context window for AI (last N messages), Message Batches for digest mode.

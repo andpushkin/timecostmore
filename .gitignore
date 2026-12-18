@@ -1,0 +1,6 @@
+/target
+backend/target
+*.db
+*.db-*
+.superpowers/
+.env
