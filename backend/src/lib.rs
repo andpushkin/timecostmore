@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod classifier;
 pub mod config;
+pub mod hub;
 pub mod connectors;
 pub mod model;
 pub mod networks;

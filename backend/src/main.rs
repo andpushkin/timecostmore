@@ -5,7 +5,8 @@ use sieve::config::Config;
 use sieve::model::now_ms;
 use sieve::pipeline::Pipeline;
 use sieve::auth::{AuthService, GoogleAuth};
-use sieve::networks::Networks;
+use sieve::hub::Hub;
+use sieve::networks::{Bridge, Networks};
 use sieve::store::Db;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +44,21 @@ async fn main() -> anyhow::Result<()> {
         _ => None,
     };
     let auth = Arc::new(AuthService::new(cfg.auth.registration, cfg.public_url.clone(), google));
-    let networks = Arc::new(Networks::disabled());
+    let hub = match (&cfg.matrix, secrets.matrix_registration_token) {
+        (Some(m), Some(token)) => {
+            let hub = Arc::new(Hub::new(db.clone(), pipeline.clone(), m.homeserver.clone(), token, cfg.matrix_prefixes()));
+            let n = hub.start_all()?;
+            tracing::info!(homeserver = %m.homeserver, accounts = n, "matrix hub enabled");
+            Some(hub)
+        }
+        _ => None,
+    };
+    let bridges: Vec<Bridge> =
+        cfg.bridges.iter().map(|b| Bridge { network: b.network.clone(), name: b.name.clone(), url: b.url.clone() }).collect();
+    if !bridges.is_empty() {
+        tracing::info!(bridges = ?bridges.iter().map(|b| &b.network).collect::<Vec<_>>(), "bridge logins enabled");
+    }
+    let networks = Arc::new(Networks::new(hub, bridges, secrets.bridge_secret.unwrap_or_default()));
 
     let retention_ms = i64::from(cfg.hidden_retention_days) * 86_400_000;
     let purge_db = db.clone();

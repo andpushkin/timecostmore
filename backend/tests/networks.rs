@@ -1,0 +1,204 @@
+//! Connecting WhatsApp/Telegram: per-account Matrix users and the bridges' provisioning API, proxied.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Opts, call, req};
+use serde_json::{Value, json};
+use sieve::model::Policy;
+use sieve::networks::{Bridge, Networks};
+use std::sync::{Arc, Mutex};
+
+const SECRET: &str = "bridge-secret-0123456789";
+
+/// Requests a fake server received: (method, path-and-query, authorization, body).
+type Log = Arc<Mutex<Vec<(String, String, String, Value)>>>;
+
+async fn serve(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+/// Homeserver: registers anyone with token "regtok"; /sync returns nothing, slowly.
+async fn fake_homeserver(registrations: Arc<Mutex<Vec<String>>>) -> String {
+    use axum::routing::{get, post};
+    let app = axum::Router::new()
+        .route(
+            "/_matrix/client/v3/register",
+            post(move |axum::Json(b): axum::Json<Value>| {
+                let regs = registrations.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    if b["auth"]["token"] == "regtok" {
+                        let user = format!("@{}:hs", b["username"].as_str().unwrap());
+                        regs.lock().unwrap().push(user.clone());
+                        axum::Json(json!({"user_id": user, "access_token": "at", "device_id": "D"})).into_response()
+                    } else {
+                        (StatusCode::UNAUTHORIZED, axum::Json(json!({"session": "s", "flows": [{"stages": ["m.login.registration_token"]}]}))).into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/v3/sync",
+            get(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                axum::Json(json!({"next_batch": "n1", "rooms": {}}))
+            }),
+        );
+    serve(app).await
+}
+
+/// Bridge provisioning API: canned answers by path; logs every request.
+async fn fake_bridge(log: Log) -> String {
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let log = log.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let bytes = axum::body::to_bytes(body, 1 << 16).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let auth = parts.headers.get("authorization").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default();
+            let pq = parts.uri.path_and_query().unwrap().to_string();
+            log.lock().unwrap().push((parts.method.to_string(), pq, auth, body.clone()));
+            let path = parts.uri.path().strip_prefix("/_matrix/provision/v3").unwrap_or("").to_owned();
+            let (status, v) = match (parts.method.as_str(), path.as_str()) {
+                ("GET", "/logins") => (200, json!({"login_ids": ["4915"]})),
+                ("GET", "/login/flows") => (200, json!({"flows": [{"id": "qr", "name": "QR code", "description": "Scan with WhatsApp"}]})),
+                ("POST", "/login/start/qr") => (200, json!({"login_id": "proc1", "type": "display_and_wait", "step_id": "fi.mau.whatsapp.login.qr",
+                    "instructions": "Scan", "display_and_wait": {"type": "qr", "data": "QRDATA"}})),
+                ("POST", "/login/start/bad") => (400, json!({"errcode": "M_BAD_STATE", "error": "nope"})),
+                ("POST", "/login/start/boom") => (500, json!({"errcode": "M_UNKNOWN", "error": "internal"})),
+                ("POST", p) if p.ends_with("/display_and_wait") => (200, json!({"login_id": "proc1", "type": "complete",
+                    "step_id": "fi.mau.whatsapp.login.complete", "complete": {"user_login_id": "4915"}})),
+                ("POST", p) if p.ends_with("/user_input") => (200, json!({"echo": body})),
+                ("POST", p) if p.starts_with("/login/cancel/") || p.starts_with("/logout/") || p.ends_with("/cancel") => (200, json!({})),
+                _ => (404, json!({"errcode": "M_UNRECOGNIZED", "error": "Unrecognized endpoint"})),
+            };
+            (StatusCode::from_u16(status).unwrap(), axum::Json(v))
+        }
+    });
+    serve(app).await
+}
+
+struct World {
+    t: common::TestApp,
+    log: Log,
+    registrations: Arc<Mutex<Vec<String>>>,
+}
+
+async fn world() -> World {
+    let log: Log = Arc::default();
+    let registrations = Arc::new(Mutex::new(Vec::new()));
+    let hs = fake_homeserver(registrations.clone()).await;
+    let bridge = fake_bridge(log.clone()).await;
+    let make: common::MakeNetworks = Box::new(move |db, pipeline| {
+        let hub = Arc::new(sieve::hub::Hub::new(db.clone(), pipeline.clone(), hs, "regtok".into(), sieve::connectors::matrix::default_prefixes()));
+        Networks::new(Some(hub), vec![Bridge { network: "whatsapp".into(), name: "WhatsApp".into(), url: bridge }], SECRET.into())
+    });
+    let t = common::app(Opts { networks: Some(make), ..Opts::default() });
+    World { t, log, registrations }
+}
+
+fn query(pq: &str, key: &str) -> Option<String> {
+    reqwest::Url::parse(&format!("http://x{pq}")).unwrap().query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+}
+
+#[tokio::test]
+async fn networks_list_creates_matrix_user_and_shows_logins() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    let (s, v) = call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!([{"network": "whatsapp", "name": "WhatsApp", "available": true, "logins": ["4915"]}]));
+
+    let account = w.t.db.get_account(u.id).unwrap().unwrap();
+    let mxid = account.matrix_user_id.clone().expect("matrix user created on first use");
+    assert!(account.matrix_created_at.is_some());
+    let (method, pq, auth, _) = w.log.lock().unwrap()[0].clone();
+    assert_eq!((method.as_str(), auth.as_str()), ("GET", "Bearer bridge-secret-0123456789"));
+    assert!(pq.starts_with("/_matrix/provision/v3/logins?"), "{pq}");
+    assert_eq!(query(&pq, "user_id"), Some(mxid.clone()), "bridge acts for this account's Matrix user");
+
+    // Asking again reuses the same Matrix user.
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    assert_eq!(w.registrations.lock().unwrap().len(), 1);
+
+    // Another account gets its own Matrix user, and the bridge is called for that user.
+    let b = common::user(&w.t, "b@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&b.token), None)).await;
+    let regs = w.registrations.lock().unwrap().clone();
+    assert_eq!(regs.len(), 2);
+    assert_ne!(regs[0], regs[1]);
+    let last = w.log.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(query(&last, "user_id"), Some(regs[1].clone()));
+}
+
+#[tokio::test]
+async fn login_steps_are_proxied() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    let app = &w.t.app;
+    let tok = Some(u.token.as_str());
+
+    let (s, v) = call(app, req("GET", "/v1/networks/whatsapp/flows", tok, None)).await;
+    assert_eq!((s, v["flows"][0]["id"].as_str()), (StatusCode::OK, Some("qr")));
+
+    let (s, step) = call(app, req("POST", "/v1/networks/whatsapp/login/start/qr", tok, None)).await;
+    assert_eq!(s, StatusCode::OK, "{step}");
+    assert_eq!((step["type"].as_str(), step["display_and_wait"]["data"].as_str()), (Some("display_and_wait"), Some("QRDATA")));
+
+    let (_, done) = call(app, req("POST", "/v1/networks/whatsapp/login/proc1/fi.mau.whatsapp.login.qr/display_and_wait", tok, None)).await;
+    assert_eq!(done["complete"]["user_login_id"], "4915");
+
+    let input = json!({"fi.mau.telegram.login.phone_number": "+4915"});
+    let (_, echo) = call(app, req("POST", "/v1/networks/whatsapp/login/proc1/fi.mau.telegram.login.phone_number/user_input", tok, Some(input.clone()))).await;
+    assert_eq!(echo["echo"], input, "fields reach the bridge unchanged");
+
+    assert_eq!(call(app, req("POST", "/v1/networks/whatsapp/login/proc1/cancel", tok, None)).await.0, StatusCode::OK);
+    assert_eq!(call(app, req("DELETE", "/v1/networks/whatsapp/logins/4915", tok, None)).await.0, StatusCode::NO_CONTENT);
+
+    let paths: Vec<(String, String)> = w.log.lock().unwrap().iter().map(|(m, pq, _, _)| (m.clone(), pq.split('?').next().unwrap().to_owned())).collect();
+    let expect = [
+        ("GET", "/_matrix/provision/v3/login/flows"),
+        ("POST", "/_matrix/provision/v3/login/start/qr"),
+        ("POST", "/_matrix/provision/v3/login/step/proc1/fi.mau.whatsapp.login.qr/display_and_wait"),
+        ("POST", "/_matrix/provision/v3/login/step/proc1/fi.mau.telegram.login.phone_number/user_input"),
+        ("POST", "/_matrix/provision/v3/login/cancel/proc1"),
+        ("POST", "/_matrix/provision/v3/logout/4915"),
+    ];
+    for (m, p) in expect {
+        assert!(paths.contains(&(m.to_owned(), p.to_owned())), "missing {m} {p} in {paths:?}");
+    }
+}
+
+#[tokio::test]
+async fn proxy_refuses_what_it_should() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    let app = &w.t.app;
+    let tok = Some(u.token.as_str());
+    assert_eq!(call(app, req("GET", "/v1/networks", None, None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(app, req("GET", "/v1/networks/signal/flows", tok, None)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(app, req("POST", "/v1/networks/whatsapp/login/proc1/step/webauthn", tok, None)).await.0, StatusCode::BAD_REQUEST);
+
+    let (s, v) = call(app, req("POST", "/v1/networks/whatsapp/login/start/bad", tok, None)).await;
+    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("nope")), "bridge errors are relayed");
+    let (s, _) = call(app, req("POST", "/v1/networks/whatsapp/login/start/boom", tok, None)).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+
+    // Path segments are re-encoded: a crafted process id can't reach other bridge endpoints.
+    w.log.lock().unwrap().clear();
+    call(app, req("POST", "/v1/networks/whatsapp/login/a%2F..%2F..%2Flogout%2Fall/s/user_input", tok, Some(json!({})))).await;
+    let pq = w.log.lock().unwrap()[0].1.clone();
+    assert!(pq.starts_with("/_matrix/provision/v3/login/step/a%2F..%2F..%2Flogout%2Fall/s/user_input?"), "{pq}");
+}
+
+#[tokio::test]
+async fn without_bridges_there_is_nothing_to_connect() {
+    let t = common::app(Opts::default());
+    let u = common::user(&t, "a@x.io", Policy::Allow).await;
+    let (s, v) = call(&t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    assert_eq!((s, v), (StatusCode::OK, json!([])));
+    assert_eq!(call(&t.app, req("GET", "/v1/networks/whatsapp/flows", Some(&u.token), None)).await.0, StatusCode::NOT_FOUND);
+}

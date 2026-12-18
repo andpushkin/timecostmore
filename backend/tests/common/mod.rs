@@ -15,16 +15,18 @@ use sieve::store::Db;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+pub type MakeNetworks = Box<dyn FnOnce(&Db, &Arc<Pipeline>) -> Networks>;
+
 pub struct Opts {
     pub registration: bool,
     /// (client_id, token_url) of a fake Google.
     pub google: Option<(String, String)>,
-    pub networks: Networks,
+    pub networks: Option<MakeNetworks>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { registration: true, google: None, networks: Networks::disabled() }
+        Opts { registration: true, google: None, networks: None }
     }
 }
 
@@ -44,7 +46,11 @@ pub fn app(opts: Opts) -> TestApp {
         GoogleAuth::new(id, "google-secret".into(), "https://accounts.google.test/auth".into(), token_url, PUBLIC_URL)
     });
     let auth = Arc::new(AuthService::new(opts.registration, Some(PUBLIC_URL.into()), google));
-    let state = AppState { db: db.clone(), pipeline: pipeline.clone(), auth, networks: Arc::new(opts.networks) };
+    let networks = match opts.networks {
+        Some(make) => make(&db, &pipeline),
+        None => Networks::disabled(),
+    };
+    let state = AppState { db: db.clone(), pipeline: pipeline.clone(), auth, networks: Arc::new(networks) };
     TestApp { app: router(state), db, pipeline }
 }
 
