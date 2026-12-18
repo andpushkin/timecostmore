@@ -73,8 +73,147 @@ impl NameCache {
     }
 }
 
+/// Bridge bots (e.g. `@whatsappbot:hs`) post status chatter; ghosts (`@whatsapp_123:hs`) are real contacts.
+pub fn is_bridge_bot(sender: &str, prefixes: &[(String, String)]) -> bool {
+    let localpart = sender.strip_prefix('@').and_then(|r| r.split(':').next()).unwrap_or("");
+    let Some(stem) = localpart.strip_suffix("bot") else { return false };
+    // "whatsappbot" -> stem "whatsapp", matching the ghost prefix "whatsapp_".
+    prefixes.iter().any(|(p, _)| p.trim_end_matches('_') == stem)
+}
+
+fn is_ghost(sender: &str, prefixes: &[(String, String)]) -> bool {
+    network_for(sender, prefixes) != "matrix"
+}
+
+/// Rooms we were invited to by a bridge bot or ghost (new chats). Other invites are ignored.
+pub fn invites_to_join(sync: &Value, own_user: &str, prefixes: &[(String, String)]) -> Vec<String> {
+    let Some(invites) = sync["rooms"]["invite"].as_object() else { return Vec::new() };
+    invites
+        .iter()
+        .filter(|(_, room)| {
+            room["invite_state"]["events"].as_array().into_iter().flatten().any(|ev| {
+                ev["type"] == "m.room.member"
+                    && ev["state_key"] == own_user
+                    && ev["content"]["membership"] == "invite"
+                    && ev["sender"].as_str().is_some_and(|s| is_bridge_bot(s, prefixes) || is_ghost(s, prefixes))
+            })
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Joined rooms whose timeline has a gap: (room_id, prev_batch).
+pub fn limited_rooms(sync: &Value) -> Vec<(String, String)> {
+    let Some(rooms) = sync["rooms"]["join"].as_object() else { return Vec::new() };
+    rooms
+        .iter()
+        .filter(|(_, r)| r["timeline"]["limited"] == true)
+        .filter_map(|(id, r)| Some((id.clone(), r["timeline"]["prev_batch"].as_str()?.to_owned())))
+        .collect()
+}
+
+const BACKFILL_MAX: usize = 300;
+const BACKFILL_PAGE: u32 = 100;
+
+fn room_url(cfg: &MatrixConfig, room: &str, tail: &str) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(&cfg.homeserver)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("homeserver URL cannot be a base"))?
+        .pop_if_empty()
+        .extend(["_matrix", "client", "v3", "rooms", room, tail]);
+    Ok(url)
+}
+
+/// Fetches events older than `from` (newest first from the server) until an already-processed
+/// event, the start of the room, or BACKFILL_MAX. Returns them oldest first.
+pub async fn backfill(http: &reqwest::Client, cfg: &MatrixConfig, store: &Store, room: &str, from: &str) -> anyhow::Result<Vec<Value>> {
+    let mut newest_first = Vec::new();
+    let mut from = from.to_owned();
+    'pages: loop {
+        let resp = http
+            .get(room_url(cfg, room, "messages")?)
+            .bearer_auth(&cfg.access_token)
+            .query(&[("dir", "b"), ("from", from.as_str()), ("limit", &BACKFILL_PAGE.to_string())])
+            .send()
+            .await?
+            .error_for_status()?;
+        let page: Value = resp.json().await?;
+        for ev in page["chunk"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(sender)) = (ev["event_id"].as_str(), ev["sender"].as_str()) {
+                if store.is_seen(&network_for(sender, &cfg.prefixes), id)? {
+                    break 'pages;
+                }
+            }
+            newest_first.push(ev.clone());
+            if newest_first.len() >= BACKFILL_MAX {
+                tracing::warn!(room, "backfill capped at {BACKFILL_MAX} events; older messages skipped");
+                break 'pages;
+            }
+        }
+        match page["end"].as_str() {
+            Some(end) if end != from => from = end.to_owned(),
+            _ => break,
+        }
+    }
+    newest_first.reverse();
+    Ok(newest_first)
+}
+
+async fn join(http: &reqwest::Client, cfg: &MatrixConfig, room: &str) -> anyhow::Result<()> {
+    http.post(room_url(cfg, room, "join")?)
+        .bearer_auth(&cfg.access_token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+/// How many messages are classified at once (AI calls are the slow part).
+const CONCURRENCY: usize = 4;
+
+/// Handles one sync response: joins bridge invites, fills timeline gaps, processes messages,
+/// and persists `next_batch` only if every message was processed (otherwise the batch is retried).
+pub async fn handle_sync(
+    http: &reqwest::Client,
+    cfg: &MatrixConfig,
+    store: &Store,
+    pipeline: &Pipeline,
+    names: &mut NameCache,
+    mut sync: Value,
+) -> anyhow::Result<()> {
+    for room in invites_to_join(&sync, &cfg.user_id, &cfg.prefixes) {
+        match join(http, cfg, &room).await {
+            Ok(()) => tracing::info!(room = %room, "joined new bridged chat"),
+            // Not fatal: the invite stays pending and is retried on the next sync.
+            Err(e) => tracing::warn!(room = %room, error = %e, "could not join invited room"),
+        }
+    }
+    for (room, prev_batch) in limited_rooms(&sync) {
+        let older = backfill(http, cfg, store, &room, &prev_batch).await?;
+        if older.is_empty() {
+            continue;
+        }
+        tracing::info!(room = %room, count = older.len(), "filled sync gap");
+        let timeline = &mut sync["rooms"]["join"][room.as_str()]["timeline"]["events"];
+        let mut events = older;
+        events.extend(timeline.as_array().cloned().unwrap_or_default());
+        *timeline = Value::Array(events);
+    }
+
+    let msgs = extract(&sync, &cfg.user_id, &cfg.prefixes, names);
+    let failures = pipeline.process_many(msgs, CONCURRENCY).await.into_iter().filter_map(Result::err).collect::<Vec<_>>();
+    if let Some(e) = failures.into_iter().next() {
+        return Err(e.context("processing sync batch; will retry from the previous position"));
+    }
+    if let Some(next) = sync["next_batch"].as_str() {
+        store.kv_set(NEXT_BATCH_KEY, next)?;
+    }
+    Ok(())
+}
+
 /// Text for the inbox, or None for events we deliberately skip.
-fn message_text(content: &Value) -> Option<String> {
+fn message_text(content: &Value, from_bot: bool) -> Option<String> {
     // Edits (m.replace) would duplicate the original in the inbox; skip in v1.
     if content["m.relates_to"]["rel_type"] == "m.replace" {
         return None;
@@ -95,7 +234,8 @@ fn message_text(content: &Value) -> Option<String> {
         "m.audio" => media("audio"),
         "m.file" => media("file"),
         "m.location" => "[location]".to_owned(),
-        // m.notice = bridge bot status chatter.
+        // Notices from the bridge bot are status chatter; from ghosts they're real (e.g. Telegram bots).
+        "m.notice" if !from_bot && !body.is_empty() => body.to_owned(),
         _ => return None,
     })
 }
@@ -121,7 +261,7 @@ pub fn extract(sync: &Value, own_user: &str, prefixes: &[(String, String)], name
             if sender == own_user {
                 continue;
             }
-            let Some(text) = message_text(&ev["content"]) else { continue };
+            let Some(text) = message_text(&ev["content"], is_bridge_bot(sender, prefixes)) else { continue };
             out.push(IncomingMessage {
                 network: network_for(sender, prefixes),
                 external_id: event_id.to_owned(),
@@ -162,6 +302,9 @@ async fn sync_once(http: &reqwest::Client, cfg: &MatrixConfig, since: Option<&st
     Ok(resp.json().await?)
 }
 
+/// Main loop: generous per-room timeline so gaps (and backfill requests) are rare.
+const MAIN_FILTER: &str = r#"{"room":{"timeline":{"limit":100}}}"#;
+
 /// Runs forever. Errors are logged and retried with exponential backoff (1 s → 60 s).
 pub async fn run(cfg: MatrixConfig, store: Store, pipeline: Arc<Pipeline>) {
     let http = reqwest::Client::builder()
@@ -172,13 +315,18 @@ pub async fn run(cfg: MatrixConfig, store: Store, pipeline: Arc<Pipeline>) {
     let mut backoff = 1u64;
 
     // Warm-up: learn names (lost on restart) and, on first ever run, skip the backlog.
-    let mut since = loop {
+    loop {
         match sync_once(&http, &cfg, None, 0, Some(WARMUP_FILTER)).await {
             Ok(v) => {
                 extract(&v, &cfg.user_id, &cfg.prefixes, &mut names);
-                let fresh = v["next_batch"].as_str().map(str::to_owned);
-                let stored = store.kv_get(NEXT_BATCH_KEY).ok().flatten();
-                break stored.or(fresh);
+                if store.kv_get(NEXT_BATCH_KEY).ok().flatten().is_none() {
+                    if let Some(fresh) = v["next_batch"].as_str() {
+                        if let Err(e) = store.kv_set(NEXT_BATCH_KEY, fresh) {
+                            tracing::error!(error = %e, "could not persist matrix sync token");
+                        }
+                    }
+                }
+                break;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "matrix warm-up sync failed; retrying in {backoff}s");
@@ -186,25 +334,17 @@ pub async fn run(cfg: MatrixConfig, store: Store, pipeline: Arc<Pipeline>) {
                 backoff = (backoff * 2).min(60);
             }
         }
-    };
+    }
     tracing::info!(user = %cfg.user_id, "matrix connector running");
 
     loop {
-        match sync_once(&http, &cfg, since.as_deref(), 30_000, None).await {
-            Ok(v) => {
-                backoff = 1;
-                for m in extract(&v, &cfg.user_id, &cfg.prefixes, &mut names) {
-                    if let Err(e) = pipeline.process(m).await {
-                        tracing::error!(error = %e, "pipeline failed for matrix message");
-                    }
-                }
-                if let Some(next) = v["next_batch"].as_str() {
-                    if let Err(e) = store.kv_set(NEXT_BATCH_KEY, next) {
-                        tracing::error!(error = %e, "could not persist matrix sync token");
-                    }
-                    since = Some(next.to_owned());
-                }
-            }
+        let since = store.kv_get(NEXT_BATCH_KEY).ok().flatten();
+        let result = match sync_once(&http, &cfg, since.as_deref(), 30_000, Some(MAIN_FILTER)).await {
+            Ok(v) => handle_sync(&http, &cfg, &store, &pipeline, &mut names, v).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => backoff = 1,
             Err(e) => {
                 tracing::warn!(error = %e, "matrix sync failed; retrying in {backoff}s");
                 tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
@@ -278,7 +418,7 @@ mod tests {
         assert_eq!((tg.network.as_str(), tg.chat_name.as_deref(), tg.sender_name.as_deref()), ("telegram", None, None));
         let emote = by_id(&msgs, "$m1").unwrap();
         assert_eq!((emote.network.as_str(), emote.text.as_str()), ("matrix", "* waves"));
-        assert_eq!(msgs.len(), 6, "t1, img, cap, bob, tg1, m1");
+        assert_eq!(msgs.len(), 7, "t1, img, cap, bob, tg1, m1, botmsg");
     }
 
     #[test]
@@ -293,4 +433,165 @@ mod tests {
         assert_eq!(msgs[0].sender_name.as_deref(), Some("Mom (WA)"));
         assert_eq!(msgs[0].chat_name.as_deref(), Some("Family"));
     }
+    // ---------- review fixes ----------
+
+    #[test]
+    fn notice_from_ghost_kept_bot_notice_skipped() {
+        let msgs = fixture();
+        assert_eq!(by_id(&msgs, "$botmsg").unwrap().text, "Your parcel arrives today");
+        assert!(by_id(&msgs, "$notice").is_none());
+        let p = default_prefixes();
+        assert!(is_bridge_bot("@whatsappbot:hs", &p));
+        assert!(is_bridge_bot("@telegrambot:example.org", &p));
+        assert!(!is_bridge_bot("@whatsapp_4915:hs", &p));
+        assert!(!is_bridge_bot("@me:hs", &p));
+    }
+
+    #[test]
+    fn invites_from_bridges_only() {
+        let invite = |inviter: &str| serde_json::json!({"invite_state": {"events": [
+            {"type": "m.room.member", "state_key": "@me:hs", "sender": inviter, "content": {"membership": "invite"}}
+        ]}});
+        let sync = serde_json::json!({"rooms": {"invite": {
+            "!a:hs": invite("@whatsappbot:hs"),
+            "!b:hs": invite("@telegram_555:hs"),
+            "!c:hs": invite("@stranger:matrix.org"),
+        }}});
+        let mut rooms = invites_to_join(&sync, "@me:hs", &default_prefixes());
+        rooms.sort();
+        assert_eq!(rooms, ["!a:hs", "!b:hs"]);
+    }
+
+    #[test]
+    fn limited_rooms_detected() {
+        let sync = serde_json::json!({"rooms": {"join": {
+            "!gap:hs": {"timeline": {"limited": true, "prev_batch": "p1", "events": []}},
+            "!ok:hs": {"timeline": {"limited": false, "prev_batch": "x", "events": []}},
+        }}});
+        assert_eq!(limited_rooms(&sync), vec![("!gap:hs".to_owned(), "p1".to_owned())]);
+    }
+
+    fn wa_event(id: &str, ts: i64) -> Value {
+        serde_json::json!({"type": "m.room.message", "event_id": id, "sender": "@whatsapp_1:hs",
+                           "origin_server_ts": ts, "content": {"msgtype": "m.text", "body": format!("msg {id}")}})
+    }
+
+    struct FakeHs {
+        url: String,
+        message_requests: Arc<std::sync::atomic::AtomicUsize>,
+        joins: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// Room "!gap:hs" history, newest first: from=p1 -> [$e3, $e2] end=p2; from=p2 -> [$e1], no end.
+    async fn fake_hs() -> FakeHs {
+        use axum::extract::{Path, Query};
+        use axum::routing::{get, post};
+        let message_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mr = message_requests.clone();
+        let j = joins.clone();
+        let app = axum::Router::new()
+            .route(
+                "/_matrix/client/v3/rooms/{room}/messages",
+                get(move |Path(room): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                    let mr = mr.clone();
+                    async move {
+                        mr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(room, "!gap:hs");
+                        assert_eq!(q.get("dir").map(String::as_str), Some("b"));
+                        axum::Json(match q.get("from").map(String::as_str) {
+                            Some("p1") => serde_json::json!({"chunk": [wa_event("$e3", 3), wa_event("$e2", 2)], "end": "p2"}),
+                            _ => serde_json::json!({"chunk": [wa_event("$e1", 1)]}),
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/_matrix/client/v3/rooms/{room}/join",
+                post(move |Path(room): Path<String>| {
+                    let j = j.clone();
+                    async move {
+                        j.lock().unwrap().push(room.clone());
+                        axum::Json(serde_json::json!({"room_id": room}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        FakeHs { url, message_requests, joins }
+    }
+
+    fn cfg(url: &str) -> MatrixConfig {
+        MatrixConfig { homeserver: url.into(), user_id: "@me:hs".into(), access_token: "t".into(), prefixes: default_prefixes() }
+    }
+
+    #[tokio::test]
+    async fn backfill_fetches_older_events_in_order() {
+        let hs = fake_hs().await;
+        let store = Store::open_memory().unwrap();
+        let evs = backfill(&reqwest::Client::new(), &cfg(&hs.url), &store, "!gap:hs", "p1").await.unwrap();
+        let ids: Vec<&str> = evs.iter().map(|e| e["event_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["$e1", "$e2", "$e3"]);
+        assert_eq!(hs.message_requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn backfill_stops_at_known_event() {
+        let hs = fake_hs().await;
+        let store = Store::open_memory().unwrap();
+        store.commit(&crate::store::msg("whatsapp", "$e2", "!gap:hs", "x", "old"), crate::model::Commit::Blocked).unwrap();
+        let evs = backfill(&reqwest::Client::new(), &cfg(&hs.url), &store, "!gap:hs", "p1").await.unwrap();
+        let ids: Vec<&str> = evs.iter().map(|e| e["event_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["$e3"]);
+        assert_eq!(hs.message_requests.load(std::sync::atomic::Ordering::SeqCst), 1, "no need to page further");
+    }
+
+    fn pipeline_for(store: &Store) -> Pipeline {
+        let mut s = crate::model::Settings::default();
+        s.default_policy = crate::model::Policy::Allow;
+        store.put_settings(&s).unwrap();
+        Pipeline::new(store.clone(), Arc::new(crate::classifier::Fixed::new(Err(crate::classifier::ClassifyError::Disabled("x".into())))))
+    }
+
+    #[tokio::test]
+    async fn handle_sync_backfills_joins_and_advances() {
+        let hs = fake_hs().await;
+        let store = Store::open_memory().unwrap();
+        let pipeline = pipeline_for(&store);
+        let sync = serde_json::json!({
+            "next_batch": "nb2",
+            "rooms": {
+                "join": {"!gap:hs": {"timeline": {"limited": true, "prev_batch": "p1", "events": [wa_event("$e4", 4)]}}},
+                "invite": {"!new:hs": {"invite_state": {"events": [
+                    {"type": "m.room.member", "state_key": "@me:hs", "sender": "@whatsappbot:hs", "content": {"membership": "invite"}}
+                ]}}}
+            }
+        });
+        handle_sync(&reqwest::Client::new(), &cfg(&hs.url), &store, &pipeline, &mut NameCache::default(), sync).await.unwrap();
+        let texts: Vec<String> = store
+            .list_messages(crate::model::Verdict::Shown, None, 50)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|m| m.msg.text)
+            .collect();
+        assert_eq!(texts, ["msg $e1", "msg $e2", "msg $e3", "msg $e4"], "gap filled, oldest first");
+        assert_eq!(store.kv_get("matrix.next_batch").unwrap().as_deref(), Some("nb2"));
+        assert_eq!(*hs.joins.lock().unwrap(), ["!new:hs"]);
+    }
+
+    #[tokio::test]
+    async fn handle_sync_does_not_advance_when_processing_fails() {
+        let store = Store::open_memory().unwrap();
+        let pipeline = pipeline_for(&store);
+        store.kv_set("matrix.next_batch", "nb1").unwrap();
+        store.exec_for_test("DROP TABLE messages");
+        let sync = serde_json::json!({"next_batch": "nb2", "rooms": {"join": {"!r:hs": {"timeline": {"events": [wa_event("$x", 1)]}}}}});
+        let r = handle_sync(&reqwest::Client::new(), &cfg("http://127.0.0.1:1"), &store, &pipeline, &mut NameCache::default(), sync).await;
+        assert!(r.is_err());
+        assert_eq!(store.kv_get("matrix.next_batch").unwrap().as_deref(), Some("nb1"), "batch must be retried");
+        assert!(!store.is_seen("whatsapp", "$x").unwrap());
+    }
+
 }

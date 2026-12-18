@@ -184,6 +184,11 @@ impl Store {
     }
 
     #[cfg(test)]
+    pub(crate) fn exec_for_test(&self, sql: &str) {
+        self.lock().execute_batch(sql).unwrap();
+    }
+
+    #[cfg(test)]
     pub(crate) fn touch_sender(&self, m: &IncomingMessage, blocked: bool) -> anyhow::Result<()> {
         touch_sender(&self.lock(), m, blocked)
     }
