@@ -32,6 +32,12 @@ docker tag "timecostmore-web:$NEW" timecostmore-web:latest
 
 rsync -a --delete --exclude /data --exclude /.env --exclude /src --exclude /.deployed --exclude /.failed \
   deploy/andpushkin/ "$APP/"
+# Keep the installed systemd units in step with the repo.
+for unit in timecostmore-deploy.service timecostmore-deploy.timer; do
+  if ! cmp -s "deploy/andpushkin/systemd/$unit" "/etc/systemd/system/$unit"; then
+    sudo cp "deploy/andpushkin/systemd/$unit" /etc/systemd/system/ && sudo systemctl daemon-reload
+  fi
+done
 sh "$APP/setup.sh"
 echo "$NEW" > "$APP/.deployed"
 rm -f "$APP/.failed"
