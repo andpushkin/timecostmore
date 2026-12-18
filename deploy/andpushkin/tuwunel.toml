@@ -1,0 +1,16 @@
+# Tuwunel for timecostmore: a private hub for the bridges and sieve (no federation), sized for a 1 GB server.
+# server_name and registration_token come from the environment (docker-compose.yml).
+[global]
+database_path = "/var/lib/tuwunel"
+address = "0.0.0.0"
+port = 8008
+# Only sieve has the registration token: it creates one Matrix user per account.
+allow_registration = true
+allow_federation = false
+appservice_dir = "/appservices"
+
+[global.cache]
+capacity_modifier = 0.25
+
+[global.rocksdb]
+cache_capacity_mb = 32.0

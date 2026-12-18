@@ -171,6 +171,29 @@ server URL. A server on another origin would need CORS, which sieve does not ena
    for each account on first use and logs it in to the bridges through their provisioning API; nobody needs a
    Matrix client.
 
+### Deploy to andpushkin.com
+
+Live at https://timecostmore.andpushkin.com (web app) and https://timecostmorebackend.andpushkin.com (API; the phone
+apps use this address). `deploy/andpushkin/` holds the server's compose project: Tuwunel, the WhatsApp bridge, sieve
+and the web app (nginx, built with `SIEVE_SERVER` = the backend address; the backend's `web_url` lets that page call
+it). Caddy and TLS come from the `andpushkin` repo, whose `caddy/Caddyfile` routes both names to these containers over
+its Docker network.
+
+- **Deploy**: the CI job "Deploy to andpushkin.com" (runs on `main`) builds both images, ships them over SSH and runs
+  `setup.sh` on the server. It needs repository secrets `SSH_HOST` (`ssh.andpushkin.com`), `SSH_USER` (`ubuntu`),
+  `SSH_PRIVATE_KEY` (a deploy key whose public half is in the server's `~/.ssh/authorized_keys`) and
+  `SSH_KNOWN_HOSTS` (`ssh-keyscan -t ed25519 ssh.andpushkin.com`); without them it builds and skips the deploy. By
+  hand: the commands at the top of `deploy/andpushkin/deploy.sh`.
+- **Secrets** are generated on the server on first deploy and stay in `~/timecostmore/.env` (mode 600). The AI filter
+  needs `ANTHROPIC_API_KEY`: set it as a repository secret (CI writes it there) or add it to that file and run
+  `docker compose up -d sieve` in `~/timecostmore`.
+- **Settings**: `docker compose exec sieve sieve config show|set …` in `~/timecostmore`.
+- **Telegram** is not deployed yet: the bridge needs an API ID and hash from my.telegram.org. Add a
+  `mautrix-telegram` service and its steps to `setup.sh` like WhatsApp's, and a `[[bridges]]` entry with
+  `sieve config set bridges …`.
+- Cloudflare proxies both names and ends a request after 100 s; the app treats that (HTTP 524) during a QR wait as
+  "still waiting" and asks again.
+
 ### Google sign-in
 
 In Google Cloud Console, create an OAuth client of type **Web application** with the redirect URI

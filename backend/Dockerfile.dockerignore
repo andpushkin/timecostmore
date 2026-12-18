@@ -9,3 +9,4 @@
 !mobile/pubspec.lock
 !mobile/lib
 !mobile/web
+!deploy/web-nginx.conf

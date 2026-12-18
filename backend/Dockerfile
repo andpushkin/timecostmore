@@ -5,6 +5,8 @@
 #   docker build -f backend/Dockerfile --target test .                         # backend test suite
 #   docker build -f backend/Dockerfile --target export --output dist .         # dist/sieve (Linux binary)
 #   docker build -f backend/Dockerfile --target web-export --output dist/web . # dist/web (static web app)
+#   docker build -f backend/Dockerfile --target web-site -t sieve-web \
+#     --build-arg SIEVE_SERVER=https://api.example.com .                       # web app on its own host (nginx)
 #   docker build -f backend/Dockerfile -t sieve .                              # runtime image (default)
 
 FROM rust:1-slim AS base
@@ -34,10 +36,18 @@ COPY mobile/pubspec.yaml mobile/pubspec.lock ./
 RUN flutter pub get
 COPY mobile/lib ./lib
 COPY mobile/web ./web
-RUN flutter build web --release --no-web-resources-cdn && cp -r build/web /web
+# Empty: the app talks to the host that serves it. Set it when another host serves the web app (then set the
+# backend's web_url to that host, so the browser may call the API).
+ARG SIEVE_SERVER=""
+RUN flutter build web --release --no-web-resources-cdn --dart-define=SIEVE_SERVER=${SIEVE_SERVER} && cp -r build/web /web
 
 FROM scratch AS web-export
 COPY --from=web /web /
+
+# The web app alone, for a host of its own.
+FROM nginx:1-alpine AS web-site
+COPY deploy/web-nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=web /web /usr/share/nginx/html
 
 # rustls + bundled SQLite: only libc/libgcc needed at runtime.
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime

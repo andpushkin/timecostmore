@@ -1,0 +1,61 @@
+# timecostmore on the andpushkin.com server. CI ships the images and runs setup.sh (see README, "Deploy to
+# andpushkin.com"). Caddy from the andpushkin repo serves, through its network andpushkin_default:
+#   https://timecostmore.andpushkin.com         → web (the Flutter web app)
+#   https://timecostmorebackend.andpushkin.com  → sieve (API for the web app and the phone apps)
+# Secrets are in .env next to this file, generated on the server by setup.sh (never in git or GitHub).
+name: timecostmore
+
+services:
+  # Private Matrix homeserver between the bridges and sieve; not reachable from outside.
+  tuwunel:
+    image: ghcr.io/matrix-construct/tuwunel:latest
+    restart: unless-stopped
+    mem_limit: 384m
+    environment:
+      TUWUNEL_CONFIG: /etc/tuwunel.toml
+      TUWUNEL_SERVER_NAME: ${SERVER_NAME:?run setup.sh}
+      TUWUNEL_REGISTRATION_TOKEN: ${SIEVE_MATRIX_REGISTRATION_TOKEN:?run setup.sh}
+    volumes:
+      - ./tuwunel.toml:/etc/tuwunel.toml:ro
+      - ./data/appservices:/appservices:ro   # bridge registrations, copied there by setup.sh
+      - tuwunel:/var/lib/tuwunel
+
+  # WhatsApp bridge (bridgev2); config.yaml and registration.yaml are made by setup.sh.
+  mautrix-whatsapp:
+    image: dock.mau.dev/mautrix/whatsapp:latest
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on: [tuwunel]
+    volumes:
+      - ./data/whatsapp:/data
+
+  sieve:
+    image: timecostmore-sieve:latest   # built by CI and loaded here (the server is too small to compile Rust)
+    restart: unless-stopped
+    mem_limit: 192m
+    depends_on: [tuwunel, mautrix-whatsapp]
+    env_file: .env
+    volumes:
+      - ./sieve.toml:/config/sieve.toml:ro   # imported into the database on first start only
+      - sieve:/data
+    networks:
+      default:
+      andpushkin:
+        aliases: [timecostmore-backend]
+
+  web:
+    image: timecostmore-web:latest     # backend/Dockerfile target web-site, built with SIEVE_SERVER = the backend URL
+    restart: unless-stopped
+    mem_limit: 64m
+    networks:
+      andpushkin:
+        aliases: [timecostmore-web]
+
+networks:
+  andpushkin:
+    external: true
+    name: andpushkin_default
+
+volumes:
+  tuwunel:
+  sieve:

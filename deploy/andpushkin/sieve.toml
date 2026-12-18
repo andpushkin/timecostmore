@@ -1,0 +1,21 @@
+# Imported into sieve's database on its first start only; later changes:
+#   docker compose exec sieve sieve config set <key> <value>   (in ~/timecostmore on the server)
+listen = "0.0.0.0:8787"
+hidden_retention_days = 14
+public_url = "https://timecostmorebackend.andpushkin.com"
+# The web app lives on its own host: it may call this API, and Google sign-in returns web users there.
+web_url = "https://timecostmore.andpushkin.com"
+
+[auth]
+registration = true
+
+[ai]
+model = "claude-opus-5-5"
+
+[matrix]
+homeserver = "http://tuwunel:8008"
+
+[[bridges]]
+network = "whatsapp"
+name = "WhatsApp"
+url = "http://mautrix-whatsapp:29318"
