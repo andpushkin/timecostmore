@@ -1,0 +1,46 @@
+# Sieve + Matrix hub. Start with: docker compose up -d   (see README.md for first-time bridge setup)
+# Secrets live in deploy/.env (never commit it):
+#   SIEVE_API_TOKEN=... SIEVE_INGEST_TOKEN=... ANTHROPIC_API_KEY=... SIEVE_MATRIX_ACCESS_TOKEN=...
+#   SERVER_NAME=example.com
+services:
+  tuwunel:
+    image: ghcr.io/matrix-construct/tuwunel:latest
+    restart: unless-stopped
+    environment:
+      TUWUNEL_SERVER_NAME: ${SERVER_NAME}
+      TUWUNEL_DATABASE_PATH: /var/lib/tuwunel
+      TUWUNEL_ADDRESS: 0.0.0.0
+      TUWUNEL_PORT: 8008
+      TUWUNEL_ALLOW_REGISTRATION: "false"
+      TUWUNEL_ALLOW_FEDERATION: "false"   # private hub: bridges + you only
+    volumes:
+      - tuwunel:/var/lib/tuwunel
+
+  mautrix-whatsapp:
+    image: dock.mau.dev/mautrix/whatsapp:latest
+    restart: unless-stopped
+    depends_on: [tuwunel]
+    volumes:
+      - ./bridges/whatsapp:/data   # config.yaml + registration.yaml generated on first run
+
+  mautrix-telegram:
+    image: dock.mau.dev/mautrix/telegram:latest
+    restart: unless-stopped
+    depends_on: [tuwunel]
+    volumes:
+      - ./bridges/telegram:/data
+
+  sieve:
+    build: ../backend
+    restart: unless-stopped
+    depends_on: [tuwunel]
+    env_file: .env
+    volumes:
+      - ./sieve.toml:/config/sieve.toml:ro
+      - sieve:/data
+    ports:
+      - "127.0.0.1:8787:8787"   # put Caddy/nginx with TLS in front for the phone
+
+volumes:
+  tuwunel:
+  sieve:

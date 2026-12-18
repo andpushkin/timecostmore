@@ -1,0 +1,25 @@
+# Sieve configuration. Secrets come from the environment, never from this file:
+#   SIEVE_API_TOKEN            bearer token for the mobile app (required)
+#   SIEVE_INGEST_TOKEN         bearer token for POST /v1/ingest forwarders (required)
+#   ANTHROPIC_API_KEY          enables the AI filter (without it, `ai` senders are shown, flagged unavailable)
+#   SIEVE_MATRIX_ACCESS_TOKEN  required when [matrix] is configured
+
+listen = "127.0.0.1:8787"
+db_path = "sieve.db"
+# Messages the AI hid are deleted after this many days.
+hidden_retention_days = 14
+
+[ai]
+# claude-opus-5-5 is the most accurate; claude-haiku-5-5 is ~40x cheaper and fine for most filtering.
+model = "claude-opus-5-5"
+base_url = "https://api.anthropic.com"
+
+# Remove this section to run with HTTP ingest only.
+[matrix]
+homeserver = "http://tuwunel:8008"
+user_id = "@me:example.com"
+
+# Extra/overriding ghost-user prefixes → network name. Defaults cover mautrix bridges
+# (whatsapp_, telegram_, signal_, instagram_, meta_, facebook_, discord_, slack_, gmessages_, linkedin_).
+[matrix.prefixes]
+# "wa_" = "whatsapp"
