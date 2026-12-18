@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (Rust, Docker)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Test
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          target: test
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+
+      - name: Export Linux binary
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          target: export
+          outputs: type=local,dest=dist
+          cache-from: type=gha,scope=backend
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sieve-linux-amd64
+          path: dist/sieve
+          if-no-files-found: error
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/sieve
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha
+
+      - name: Build (and on push, publish) runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=backend
+
+  android:
+    name: Mobile tests + Android APK (Flutter, Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Analyze + test
+        uses: docker/build-push-action@v6
+        with:
+          context: mobile
+          target: test
+          cache-from: type=gha,scope=mobile
+          cache-to: type=gha,scope=mobile,mode=max
+
+      - name: Signing key
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_PROPERTIES: ${{ secrets.ANDROID_KEY_PROPERTIES }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEY_PROPERTIES" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/upload-keystore.jks"
+            printf '%s\n' "$KEY_PROPERTIES" > "$RUNNER_TEMP/key.properties"
+            {
+              echo 'files<<EOF'
+              echo "android_keystore=$RUNNER_TEMP/upload-keystore.jks"
+              echo "android_key_properties=$RUNNER_TEMP/key.properties"
+              echo 'EOF'
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 / ANDROID_KEY_PROPERTIES not set: APK is signed with a throwaway debug key."
+          fi
+
+      - name: Build APK
+        uses: docker/build-push-action@v6
+        with:
+          context: mobile
+          target: export
+          outputs: type=local,dest=dist
+          build-args: BUILD_NUMBER=${{ github.run_number }}
+          secret-files: ${{ steps.sign.outputs.files }}
+          cache-from: type=gha,scope=mobile
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sieve-inbox-apk
+          path: dist/sieve-inbox.apk
+          if-no-files-found: error
+
+  ios:
+    # Apple's toolchain only runs on macOS, so this is the one job that isn't Docker.
+    name: iOS build (macOS)
+    runs-on: macos-latest
+    if: github.event_name != 'pull_request'
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.44.0
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: Release build for devices (unsigned; proves the app compiles for iOS)
+        run: flutter build ios --release --no-codesign --build-number=${{ github.run_number }}
+      - name: Simulator build (runnable demo on a Mac)
+        run: |
+          flutter build ios --simulator --debug
+          cd build/ios/iphonesimulator && zip -qry "$GITHUB_WORKSPACE/sieve-ios-simulator.zip" Runner.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sieve-ios-simulator
+          path: sieve-ios-simulator.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish demo release
+    needs: [backend, android, ios]
+    if: >-
+      always() && github.event_name == 'push' &&
+      needs.backend.result == 'success' && needs.android.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect files
+        run: |
+          mkdir -p out
+          cp artifacts/sieve-inbox-apk/sieve-inbox.apk out/
+          cp artifacts/sieve-linux-amd64/sieve out/sieve-linux-amd64
+          if [ -f artifacts/sieve-ios-simulator/sieve-ios-simulator.zip ]; then
+            cp artifacts/sieve-ios-simulator/sieve-ios-simulator.zip out/
+          fi
+          ls -la out
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          notes="Built from ${GITHUB_SHA::7} by run #${GITHUB_RUN_NUMBER}.
+
+          - sieve-inbox.apk: Android app. Open it and tap \"Try the demo\" to use built-in sample data, no server needed.
+          - sieve-ios-simulator.zip: iOS app for the Simulator on a Mac (unzip, then drag Runner.app onto a booted simulator).
+          - sieve-linux-amd64: backend binary. The container image is ghcr.io/${GITHUB_REPOSITORY_OWNER}/sieve."
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --notes "$notes" --verify-tag
+          else
+            gh release delete demo --yes --cleanup-tag || true
+            gh release create demo out/* --prerelease --target "$GITHUB_SHA" \
+              --title "Demo build (main @ ${GITHUB_SHA::7})" --notes "$notes"
+          fi

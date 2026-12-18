@@ -1,5 +1,7 @@
 # Sieve
 
+[![CI](https://github.com/andrewpushkin/timecostmore/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewpushkin/timecostmore/actions/workflows/ci.yml)
+
 A self-hosted backend that collects your messages from WhatsApp, Telegram, Signal, Instagram and others,
 filters them per contact, and serves them to your own mobile app.
 
@@ -43,6 +45,23 @@ the previous version. Use your own keystore before distributing the APK.
 `key.properties`: `storeFile=upload-keystore.jks`, `storePassword=…`, `keyAlias=…`, `keyPassword=…`.
 
 To run any Flutter command without installing Flutter: `mobile/flutterw flutter <args>`.
+
+### CI (GitHub Actions)
+
+`.github/workflows/ci.yml` runs on every push to `main`, on every PR, and on `v*` tags:
+
+| Job | What |
+|---|---|
+| Backend | `cargo test` and the binary in Docker; pushes the image `ghcr.io/andrewpushkin/sieve` on push |
+| Android | `flutter analyze` + `flutter test` and the signed APK in Docker |
+| iOS (macOS runner, not on PRs) | unsigned device release build, and a Simulator build of the demo |
+| Release | `main` updates the rolling **`demo`** pre-release (APK, iOS Simulator app, backend binary); a `v*` tag makes a versioned release |
+
+APK signing uses the repo secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEY_PROPERTIES` (with `storeFile=upload-keystore.jks`).
+Every build is signed with the same key, so updates install over older versions.
+
+**Try the demo:** install `sieve-inbox.apk` from the `demo` release and tap **Try the demo**. It uses built-in sample
+WhatsApp, Telegram and Signal messages, AI decisions with reasons, and a new simulated message every ~12 s. No server is needed.
 
 ### Run the backend
 
