@@ -2,6 +2,8 @@
 
 use crate::model::IncomingMessage;
 use futures::future::BoxFuture;
+pub mod claude;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
