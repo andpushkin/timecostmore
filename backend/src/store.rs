@@ -419,6 +419,16 @@ impl Store {
         self.kv_set(SETTINGS_KEY, &serde_json::to_string(s)?)
     }
 
+    /// Records that this account just connected `network` (a bridge login completed).
+    pub fn note_connected(&self, network: &str, at_ms: i64) -> anyhow::Result<()> {
+        self.kv_set(&format!("connected:{network}"), &at_ms.to_string())
+    }
+
+    /// When this account last connected `network`; older messages from it are history, not imported.
+    pub fn connected_since(&self, network: &str) -> anyhow::Result<Option<i64>> {
+        Ok(self.kv_get(&format!("connected:{network}"))?.and_then(|v| v.parse().ok()))
+    }
+
     fn kv_key(&self, key: &str) -> String {
         format!("acct:{}:{key}", self.account)
     }

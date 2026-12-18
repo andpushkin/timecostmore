@@ -136,7 +136,17 @@ async fn start(State(s): State<AppState>, Extension(me): Extension<Session>, Pat
     let n = &s.networks;
     let b = n.bridge(&network)?;
     let user = n.matrix_user(me.store.account_id()).await?;
-    Ok(Json(n.call(b, &user, reqwest::Method::POST, &["login", "start", &flow], Some(json!({}))).await?))
+    let v = n.call(b, &user, reqwest::Method::POST, &["login", "start", &flow], Some(json!({}))).await?;
+    note_if_complete(&me, &network, &v)?;
+    Ok(Json(v))
+}
+
+/// A finished login: from now on this network's messages are new, everything older is history.
+fn note_if_complete(me: &Session, network: &str, step: &Value) -> ApiResult<()> {
+    if step["type"] == "complete" {
+        me.store.note_connected(network, crate::model::now_ms())?;
+    }
+    Ok(())
 }
 
 async fn step(
@@ -155,7 +165,9 @@ async fn step(
         "user_input" => body.map(|Json(v)| v).filter(Value::is_object).unwrap_or_else(|| json!({})),
         _ => json!({}),
     };
-    Ok(Json(n.call(b, &user, reqwest::Method::POST, &["login", "step", &process, &step, &kind], Some(body)).await?))
+    let v = n.call(b, &user, reqwest::Method::POST, &["login", "step", &process, &step, &kind], Some(body)).await?;
+    note_if_complete(&me, &network, &v)?;
+    Ok(Json(v))
 }
 
 async fn cancel(State(s): State<AppState>, Extension(me): Extension<Session>, Path((network, process)): Path<(String, String)>) -> ApiResult<Json<Value>> {

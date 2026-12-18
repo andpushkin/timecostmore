@@ -207,7 +207,15 @@ pub async fn handle_sync(
         store.note_chat(&network, &room, names_room(names, &sync, &room).as_deref())?;
     }
     let mut msgs = extract(&sync, &cfg.user_id, &cfg.prefixes, names);
-    msgs.retain(|m| m.sent_at >= cfg.min_ts);
+    // History the bridge backfills on connecting (possibly days of it) is not imported: per network, only
+    // messages sent after the account connected it (and after its Matrix user existed) are filtered and shown.
+    let mut since: HashMap<String, i64> = HashMap::new();
+    for m in &msgs {
+        if !since.contains_key(&m.network) {
+            since.insert(m.network.clone(), store.connected_since(&m.network)?.unwrap_or(0).max(cfg.min_ts));
+        }
+    }
+    msgs.retain(|m| m.sent_at >= since[&m.network]);
     let failures = pipeline.process_many(store, msgs, CONCURRENCY).await.into_iter().filter_map(Result::err).collect::<Vec<_>>();
     if let Some(e) = failures.into_iter().next() {
         return Err(e.context("processing sync batch; will retry from the previous position"));
@@ -698,6 +706,22 @@ mod tests {
         assert_eq!(texts, ["msg $e1", "msg $e2", "msg $e3", "msg $e4"], "gap filled, oldest first");
         assert_eq!(store.kv_get("matrix.next_batch").unwrap().as_deref(), Some("nb2"));
         assert_eq!(*hs.joins.lock().unwrap(), ["!new:hs"]);
+    }
+
+    /// Connecting backfills history (sometimes days of it). Only messages sent after the network was connected
+    /// are filtered and shown; a later chat's first message is kept.
+    #[tokio::test]
+    async fn history_from_before_connecting_is_not_imported() {
+        let store = Store::open_memory().unwrap();
+        let pipeline = pipeline_for(&store);
+        store.note_connected("whatsapp", 5_000).unwrap();
+        let sync = serde_json::json!({"next_batch": "nb", "rooms": {"join": {"!wa:hs": {"timeline": {"events": [
+            wa_event("$old", 4_000), wa_event("$new", 6_000)
+        ]}}}}});
+        handle_sync(&reqwest::Client::new(), &cfg("http://127.0.0.1:1"), &store, &pipeline, &mut NameCache::default(), sync).await.unwrap();
+        let texts: Vec<String> =
+            store.list_messages(crate::model::Verdict::Shown, None, 50).unwrap().into_iter().map(|m| m.msg.text).collect();
+        assert_eq!(texts, ["msg $new"]);
     }
 
     #[tokio::test]

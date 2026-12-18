@@ -18,9 +18,9 @@ fn signed_in(s: &AppState, account: &crate::accounts::Account) -> ApiResult<Valu
     Ok(json!({"token": token, "account": AccountInfo::from(account)}))
 }
 
-/// Argon2 is CPU-heavy; keep it off the (single) async thread.
+/// Argon2 is CPU- and memory-heavy: off the (single) async thread, a few at a time.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| ApiError::from(anyhow::anyhow!("blocking task: {e}")))
+    crate::auth::hashing(f).await.map_err(ApiError::from)
 }
 
 pub async fn providers(State(s): State<AppState>) -> Json<Value> {
@@ -59,27 +59,25 @@ pub struct LoginBody {
 pub async fn login(State(s): State<AppState>, Json(b): Json<LoginBody>) -> ApiResult<Json<Value>> {
     let email = normalize_email(&b.email).unwrap_or_default();
     let now = now_ms();
-    if !s.auth.limiter.allowed(&email, now) {
+    if !s.auth.limiter.attempt(&email, now) {
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts; try again in 15 minutes"));
     }
     let account = s.db.account_by_email(&email)?;
     // Unknown emails and Google-only accounts still pay for one Argon2 verification.
-    let hash = account.as_ref().and_then(|a| a.password_hash.clone()).unwrap_or_else(|| dummy_hash().to_owned());
-    let ok = blocking(move || verify_password(&hash, &b.password)).await?;
+    let hash = account.as_ref().and_then(|a| a.password_hash.clone());
+    let ok = blocking(move || verify_password(hash.as_deref().unwrap_or_else(|| dummy_hash()), &b.password)).await?;
     match account {
         Some(a) if ok && a.password_hash.is_some() => {
             s.auth.limiter.succeeded(&email);
             Ok(Json(signed_in(&s, &a)?))
         }
-        _ => {
-            s.auth.limiter.failed(&email, now);
-            Err(ApiError::new(StatusCode::UNAUTHORIZED, BAD_LOGIN))
-        }
+        _ => Err(ApiError::new(StatusCode::UNAUTHORIZED, BAD_LOGIN)),
     }
 }
 
 pub async fn logout(State(s): State<AppState>, Extension(me): Extension<Session>) -> ApiResult<StatusCode> {
     s.db.delete_session(&me.token)?;
+    let _ = s.auth.signed_out.send(crate::accounts::hash_token(&me.token)); // no open streams is fine
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -95,10 +93,17 @@ pub async fn rotate_ingest_token(State(s): State<AppState>, Extension(me): Exten
 #[derive(Deserialize)]
 pub struct ExchangeBody {
     code: String,
+    /// The secret whose hash the client sent to /google/start.
+    verifier: Option<String>,
 }
 
 pub async fn exchange(State(s): State<AppState>, Json(b): Json<ExchangeBody>) -> ApiResult<Json<Value>> {
-    let id = s.auth.codes.redeem(&b.code, now_ms()).ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Sign-in link expired; try again"))?;
+    let verifier = b.verifier.ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "verifier is required"))?;
+    let id = s
+        .auth
+        .codes
+        .redeem(&b.code, &verifier, now_ms())
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Sign-in link expired; try again"))?;
     let a = s.db.get_account(id)?.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "account gone"))?;
     Ok(Json(signed_in(&s, &a)?))
 }
@@ -106,6 +111,8 @@ pub async fn exchange(State(s): State<AppState>, Json(b): Json<ExchangeBody>) ->
 #[derive(Deserialize)]
 pub struct StartQuery {
     client: String,
+    /// base64url(SHA-256(verifier)); the verifier stays with the client until /v1/auth/exchange.
+    challenge: Option<String>,
 }
 
 fn redirect(to: &str) -> Response {
@@ -119,7 +126,11 @@ pub async fn google_start(State(s): State<AppState>, Query(q): Query<StartQuery>
         "app" => ClientKind::App,
         _ => return Err(ApiError::new(StatusCode::BAD_REQUEST, "client must be web or app")),
     };
-    Ok(redirect(&google.start(client, now_ms())))
+    let challenge = q
+        .challenge
+        .filter(|c| crate::auth::valid_challenge(c))
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "challenge is required; please update the app"))?;
+    Ok(redirect(&google.start(client, &challenge, now_ms())))
 }
 
 #[derive(Deserialize)]
@@ -133,7 +144,7 @@ pub async fn google_callback(State(s): State<AppState>, Query(q): Query<Callback
     let google = s.auth.google.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Google sign-in is not enabled on this server"))?;
     let now = now_ms();
     // Without a known state we don't know which app to return to, and the request may be forged: stop here.
-    let (verifier, client) = q
+    let (verifier, client, client_challenge) = q
         .state
         .as_deref()
         .and_then(|st| google.take_state(st, now))
@@ -147,7 +158,7 @@ pub async fn google_callback(State(s): State<AppState>, Query(q): Query<Callback
         _ => Err("Google sign-in failed; please try again".to_owned()),
     };
     let to = match result {
-        Ok(account) => s.auth.client_redirect(client, Ok(&s.auth.codes.issue(account, now))),
+        Ok(account) => s.auth.client_redirect(client, Ok(&s.auth.codes.issue(account, &client_challenge, now))),
         Err(msg) => s.auth.client_redirect(client, Err(&msg)),
     };
     Ok(redirect(&to))

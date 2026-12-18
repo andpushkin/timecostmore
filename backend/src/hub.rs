@@ -8,7 +8,7 @@ use crate::connectors::matrix::{self, MatrixConfig};
 use crate::model::now_ms;
 use crate::pipeline::Pipeline;
 use crate::store::Db;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,8 +21,9 @@ pub struct Hub {
     prefixes: Vec<(String, String)>,
     http: reqwest::Client,
     running: Mutex<HashSet<i64>>,
-    /// Serializes Matrix user creation so two requests can't create two users for one account.
-    creating: tokio::sync::Mutex<()>,
+    /// Per account: serializes Matrix user creation so two requests can't create two users for one account,
+    /// without making other accounts wait.
+    creating: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Hub {
@@ -43,7 +44,7 @@ impl Hub {
             prefixes,
             http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("client builds"),
             running: Mutex::new(HashSet::new()),
-            creating: tokio::sync::Mutex::new(()),
+            creating: Mutex::new(HashMap::new()),
         }
     }
 
@@ -58,11 +59,13 @@ impl Hub {
 
     /// The account's Matrix user id, creating the user (and starting its sync loop) on first use.
     pub async fn ensure(&self, account: i64) -> anyhow::Result<String> {
-        let _guard = self.creating.lock().await;
-        let a = self.db.get_account(account)?.ok_or_else(|| anyhow::anyhow!("no account {account}"))?;
-        if let Some(user) = a.matrix_user_id.clone() {
-            self.spawn(account, user.clone(), None, a.matrix_created_at.unwrap_or(0));
+        if let Some(user) = self.existing(account)? {
             return Ok(user);
+        }
+        let lock = self.creating.lock().unwrap_or_else(|e| e.into_inner()).entry(account).or_default().clone();
+        let _guard = lock.lock().await;
+        if let Some(user) = self.existing(account)? {
+            return Ok(user); // created while we waited
         }
         let mut suffix = [0u8; 4];
         getrandom::fill(&mut suffix).expect("OS random number generator");
@@ -79,6 +82,12 @@ impl Hub {
         Ok(user)
     }
 
+    /// The account's Matrix user if it has one (making sure its sync loop runs).
+    fn existing(&self, account: i64) -> anyhow::Result<Option<String>> {
+        let a = self.db.get_account(account)?.ok_or_else(|| anyhow::anyhow!("no account {account}"))?;
+        Ok(a.matrix_user_id.inspect(|user| self.spawn(account, user.clone(), None, a.matrix_created_at.unwrap_or(0))))
+    }
+
     fn spawn(&self, account: i64, user_id: String, token: Option<String>, min_ts: i64) {
         if !self.running.lock().unwrap_or_else(|e| e.into_inner()).insert(account) {
             return;
@@ -89,6 +98,8 @@ impl Hub {
         tokio::spawn(async move {
             let mut token = token;
             let mut backoff = 1u64;
+            // Grows while the homeserver keeps rejecting fresh tokens; resets once a token works for a while.
+            let mut rejected_backoff = 1u64;
             loop {
                 let access_token = match token.take() {
                     Some(t) => t,
@@ -112,8 +123,14 @@ impl Hub {
                     prefixes: prefixes.clone(),
                     min_ts,
                 };
+                let started = std::time::Instant::now();
                 matrix::run(cfg, store.clone(), pipeline.clone()).await;
-                tracing::info!(account, "matrix access token rejected; signing in again");
+                if started.elapsed() > Duration::from_secs(60) {
+                    rejected_backoff = 1;
+                }
+                tracing::info!(account, "matrix access token rejected; signing in again in {rejected_backoff}s");
+                tokio::time::sleep(Duration::from_secs(rejected_backoff)).await;
+                rejected_backoff = (rejected_backoff * 2).min(300);
             }
         });
     }

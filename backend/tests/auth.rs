@@ -65,6 +65,20 @@ async fn wrong_password_and_rate_limit() {
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "even the right password waits after 10 failures");
 }
 
+/// Guesses sent in parallel must not slip past the limit (the check and the count are one step).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_guesses_are_still_limited() {
+    let t = common::app(Opts::default());
+    register(&t.app, "a@x.io").await;
+    let guesses = (0..20).map(|_| {
+        let app = t.app.clone();
+        tokio::spawn(async move { call(&app, req("POST", "/v1/auth/login", None, creds("a@x.io", "wrong-password"))).await.0 })
+    });
+    let statuses = futures::future::join_all(guesses).await;
+    let checked = statuses.iter().filter(|s| *s.as_ref().unwrap() == StatusCode::UNAUTHORIZED).count();
+    assert!(checked <= 10, "{checked} passwords were checked; the limit is 10");
+}
+
 #[tokio::test]
 async fn forwarder_token_ingests_into_its_account_only() {
     let t = common::app(Opts::default());
@@ -141,9 +155,20 @@ async fn google_app(registration: bool) -> G {
     G { t, claims: claims_, seen }
 }
 
+/// The secret the signing-in app (or browser tab) keeps; only its hash goes to /google/start.
+const VERIFIER: &str = "app-verifier-0123456789abcdefghijklmnopqrstu";
+
+fn start_uri(client: &str) -> String {
+    format!("/v1/auth/google/start?client={client}&challenge={}", sieve::auth::pkce_challenge(VERIFIER))
+}
+
+fn exchange_body(code: &str) -> Option<Value> {
+    Some(json!({"code": code, "verifier": VERIFIER}))
+}
+
 /// Runs start → callback; returns the final redirect.
 async fn sign_in(g: &G, client: &str, code: &str) -> String {
-    let (s, to_google) = location(&g.t.app, &format!("/v1/auth/google/start?client={client}")).await;
+    let (s, to_google) = location(&g.t.app, &start_uri(client)).await;
     assert_eq!(s, StatusCode::FOUND);
     let state = query(&to_google, "state").unwrap();
     let (s, back) = location(&g.t.app, &format!("/v1/auth/google/callback?code={code}&state={state}")).await;
@@ -157,7 +182,7 @@ async fn google_web_sign_in_creates_account_and_session() {
     let (_, p) = call(&g.t.app, req("GET", "/v1/auth/providers", None, None)).await;
     assert_eq!(p["google"], true);
 
-    let (_, to_google) = location(&g.t.app, "/v1/auth/google/start?client=web").await;
+    let (_, to_google) = location(&g.t.app, &start_uri("web")).await;
     assert!(to_google.starts_with("https://accounts.google.test/auth?"), "{to_google}");
     assert_eq!(query(&to_google, "client_id").as_deref(), Some("cid"));
     assert_eq!(query(&to_google, "redirect_uri").as_deref(), Some("https://sieve.test/v1/auth/google/callback"));
@@ -174,12 +199,12 @@ async fn google_web_sign_in_creates_account_and_session() {
     assert_eq!((form["client_secret"].as_str(), form["redirect_uri"].as_str()), (Some("google-secret"), Some("https://sieve.test/v1/auth/google/callback")));
 
     let code = query(&back, "auth_code").unwrap();
-    let (s, v) = call(&g.t.app, req("POST", "/v1/auth/exchange", None, Some(json!({"code": code})))).await;
+    let (s, v) = call(&g.t.app, req("POST", "/v1/auth/exchange", None, exchange_body(&code))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!((v["account"]["email"].as_str(), v["account"]["google"].as_bool()), (Some("gina@gmail.com"), Some(true)));
     let token = v["token"].as_str().unwrap();
     assert_eq!(call(&g.t.app, req("GET", "/v1/me", Some(token), None)).await.0, StatusCode::OK);
-    assert_eq!(call(&g.t.app, req("POST", "/v1/auth/exchange", None, Some(json!({"code": code})))).await.0, StatusCode::UNAUTHORIZED, "single use");
+    assert_eq!(call(&g.t.app, req("POST", "/v1/auth/exchange", None, exchange_body(&code))).await.0, StatusCode::UNAUTHORIZED, "single use");
     // The state was single use too.
     let (_, again) = location(&g.t.app, &format!("/v1/auth/google/callback?code=good-code&state={state}")).await;
     assert!(again.is_empty(), "replayed state must not redirect anywhere");
@@ -187,7 +212,7 @@ async fn google_web_sign_in_creates_account_and_session() {
     // Signing in again finds the same account.
     let back = sign_in(&g, "app", "good-code").await;
     assert!(back.starts_with("app.sieve.inbox://auth?code="), "{back}");
-    let (_, v2) = call(&g.t.app, req("POST", "/v1/auth/exchange", None, Some(json!({"code": query(&back, "code").unwrap()})))).await;
+    let (_, v2) = call(&g.t.app, req("POST", "/v1/auth/exchange", None, exchange_body(&query(&back, "code").unwrap()))).await;
     assert_eq!(v2["account"]["id"], v["account"]["id"]);
 }
 
@@ -209,13 +234,35 @@ async fn google_rejections() {
     let back = sign_in(&g, "app", "good-code").await;
     assert!(query(&back, "error").unwrap().contains("password"), "{back}");
 
-    let (s, _) = location(&g.t.app, "/v1/auth/google/start?client=desktop").await;
+    let (s, _) = location(&g.t.app, &start_uri("desktop")).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = location(&g.t.app, "/v1/auth/google/start?client=web").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "the client's challenge is required");
 
     let closed = google_app(false).await;
     let back = sign_in(&closed, "web", "good-code").await;
     assert!(query(&back, "auth_error").unwrap().contains("closed"), "{back}");
 
     let none = common::app(Opts::default());
-    assert_eq!(location(&none.app, "/v1/auth/google/start?client=web").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(location(&none.app, &start_uri("web")).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Login CSRF: a code from someone else's sign-in (e.g. a link they send you) must not sign you in.
+#[tokio::test]
+async fn google_code_only_works_with_the_verifier_of_the_client_that_started() {
+    let g = google_app(true).await;
+    let exchange = |body: Value| call(&g.t.app, req("POST", "/v1/auth/exchange", None, Some(body)));
+
+    let code = query(&sign_in(&g, "web", "good-code").await, "auth_code").unwrap();
+    let (s, v) = exchange(json!({"code": code})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "verifier missing: {v}");
+
+    let code = query(&sign_in(&g, "web", "good-code").await, "auth_code").unwrap();
+    let (s, _) = exchange(json!({"code": code, "verifier": "someone-elses-verifier-0123456789abcdefghij"})).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "wrong verifier");
+    let (s, _) = exchange(json!({"code": code, "verifier": VERIFIER})).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "a code tried with a wrong verifier is spent");
+
+    let code = query(&sign_in(&g, "app", "good-code").await, "code").unwrap();
+    assert_eq!(exchange(json!({"code": code, "verifier": VERIFIER})).await.0, StatusCode::OK);
 }

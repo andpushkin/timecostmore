@@ -17,6 +17,10 @@ struct Matrix {
     registrations: Vec<String>,
     passwords: std::collections::HashMap<String, String>,
     logins: Vec<String>,
+    /// Registration hangs this long (a stuck homeserver).
+    register_delay_ms: u64,
+    /// Every /sync answers 401 (a homeserver that keeps rejecting tokens).
+    reject_sync: bool,
 }
 
 /// Requests a fake server received: (method, path-and-query, authorization, body).
@@ -32,7 +36,7 @@ async fn serve(app: axum::Router) -> String {
 /// Homeserver: registers anyone with token "regtok", logs in with the registered password; /sync returns nothing, slowly.
 async fn fake_homeserver(mx: Arc<Mutex<Matrix>>) -> String {
     use axum::routing::{get, post};
-    let mx2 = mx.clone();
+    let (mx2, mx3) = (mx.clone(), mx.clone());
     let app = axum::Router::new()
         .route(
             "/_matrix/client/v3/login",
@@ -57,6 +61,8 @@ async fn fake_homeserver(mx: Arc<Mutex<Matrix>>) -> String {
                 let mx = mx.clone();
                 async move {
                     use axum::response::IntoResponse;
+                    let delay = mx.lock().unwrap().register_delay_ms;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     if b["auth"]["token"] == "regtok" {
                         let user = format!("@{}:hs", b["username"].as_str().unwrap());
                         let mut m = mx.lock().unwrap();
@@ -71,9 +77,16 @@ async fn fake_homeserver(mx: Arc<Mutex<Matrix>>) -> String {
         )
         .route(
             "/_matrix/client/v3/sync",
-            get(|| async {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                axum::Json(json!({"next_batch": "n1", "rooms": {}}))
+            get(move || {
+                let mx = mx3.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    if mx.lock().unwrap().reject_sync {
+                        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"errcode": "M_UNKNOWN_TOKEN"}))).into_response();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    axum::Json(json!({"next_batch": "n1", "rooms": {}})).into_response()
+                }
             }),
         );
     serve(app).await
@@ -172,6 +185,39 @@ async fn after_a_restart_the_matrix_user_signs_in_again_with_its_derived_passwor
     assert_eq!(w.registrations().len(), 1, "no second Matrix user");
 }
 
+/// One account's stuck Matrix registration must not hold up everyone else's /v1/networks.
+#[tokio::test]
+async fn a_stuck_registration_does_not_block_other_accounts() {
+    let w = world().await;
+    let a = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&a.token), None)).await;
+    w.mx.lock().unwrap().register_delay_ms = 5_000;
+    let b = common::user(&w.t, "b@x.io", Policy::Allow).await;
+    let app = w.t.app.clone();
+    let stuck = tokio::spawn(async move { call(&app, req("GET", "/v1/networks", Some(&b.token), None)).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let t0 = std::time::Instant::now();
+    let (s, _) = call(&w.t.app, req("GET", "/v1/networks", Some(&a.token), None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1), "waited {:?} behind another account", t0.elapsed());
+    stuck.abort();
+}
+
+/// A homeserver that rejects every token must not make sieve sign in again in a tight loop.
+#[tokio::test]
+async fn rejected_tokens_back_off() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    w.mx.lock().unwrap().reject_sync = true;
+    let restarted = hub(&w.t.db, &w.t.pipeline, &w.hs);
+    restarted.start_all().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let n = w.mx.lock().unwrap().logins.len();
+    assert!((1..=3).contains(&n), "{n} sign-ins in 1.5 s");
+}
+
 #[tokio::test]
 async fn networks_list_creates_matrix_user_and_shows_logins() {
     let w = world().await;
@@ -216,8 +262,12 @@ async fn login_steps_are_proxied() {
     assert_eq!(s, StatusCode::OK, "{step}");
     assert_eq!((step["type"].as_str(), step["display_and_wait"]["data"].as_str()), (Some("display_and_wait"), Some("QRDATA")));
 
+    assert_eq!(w.t.db.account(u.id).connected_since("whatsapp").unwrap(), None);
+    let before = sieve::model::now_ms();
     let (_, done) = call(app, req("POST", "/v1/networks/whatsapp/login/proc1/fi.mau.whatsapp.login.qr/display_and_wait", tok, None)).await;
     assert_eq!(done["complete"]["user_login_id"], "4915");
+    let since = w.t.db.account(u.id).connected_since("whatsapp").unwrap().expect("connect time recorded");
+    assert!(since >= before, "history from before this moment isn't imported");
 
     let input = json!({"fi.mau.telegram.login.phone_number": "+4915"});
     let (_, echo) = call(app, req("POST", "/v1/networks/whatsapp/login/proc1/fi.mau.telegram.login.phone_number/user_input", tok, Some(input.clone()))).await;

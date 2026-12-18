@@ -134,6 +134,31 @@ async fn stream_delivers_shown_messages() {
     assert!(text.contains("\"text\":\"live!\""), "{text}");
 }
 
+/// Signing out ends that session's open live stream (a lost device stops receiving messages).
+#[tokio::test]
+async fn signing_out_closes_the_sessions_live_stream() {
+    let t = common::app(common::Opts::default());
+    let u = common::user(&t, "u@x.io", Policy::Allow).await;
+    let (_, other) = call(&t.app, req("POST", "/v1/auth/login", None, Some(json!({"email": "u@x.io", "password": "password-123"})))).await;
+    let other = other["token"].as_str().unwrap().to_owned();
+    let open = |token: String| {
+        let app = t.app.clone();
+        async move { app.oneshot(req("GET", "/v1/stream", Some(&token), None)).await.unwrap().into_body() }
+    };
+    let mut mine = open(u.token.clone()).await;
+    let mut theirs = open(other.clone()).await;
+
+    assert_eq!(call(&t.app, req("POST", "/v1/auth/logout", Some(&u.token), None)).await.0, StatusCode::NO_CONTENT);
+    let end = tokio::time::timeout(std::time::Duration::from_secs(2), mine.frame()).await.expect("stream must end, not hang");
+    assert!(end.is_none(), "the signed-out session's stream ends");
+
+    // The other session's stream is untouched.
+    let m: sieve::model::IncomingMessage = serde_json::from_value(incoming("e9", "a", "still here")).unwrap();
+    t.pipeline.process(&t.db.account(u.id), m).await.unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), theirs.frame()).await.unwrap().unwrap().unwrap();
+    assert!(String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap().contains("still here"));
+}
+
 #[tokio::test]
 async fn show_moves_hidden_message_to_inbox_and_pushes_it() {
     let t = common::app(common::Opts::default());

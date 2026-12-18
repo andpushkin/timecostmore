@@ -69,16 +69,20 @@ impl LoginLimiter {
         v.len()
     }
 
-    pub fn allowed(&self, email: &str, now: i64) -> bool {
-        self.failures(email, now) < LIMIT_FAILURES
-    }
-
-    pub fn failed(&self, email: &str, now: i64) {
+    /// Counts an attempt and says whether it may proceed, in one step: parallel guesses can't all pass the check
+    /// before any of them is counted. A correct password then clears the count ([`Self::succeeded`]).
+    pub fn attempt(&self, email: &str, now: i64) -> bool {
         let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > MAX_PENDING {
             map.retain(|_, v| v.iter().any(|t| now - t < LIMIT_WINDOW_MS));
         }
-        map.entry(email.to_owned()).or_default().push(now);
+        let v = map.entry(email.to_owned()).or_default();
+        v.retain(|t| now - t < LIMIT_WINDOW_MS);
+        if v.len() >= LIMIT_FAILURES {
+            return false;
+        }
+        v.push(now);
+        true
     }
 
     pub fn succeeded(&self, email: &str) {
@@ -86,25 +90,49 @@ impl LoginLimiter {
     }
 }
 
-/// One-time codes that hand a fresh session from the Google callback to the app.
+/// How many Argon2 runs (19 MiB each) may happen at once; more requests wait their turn.
+pub const HASHING_AT_ONCE: usize = 2;
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HASHING_AT_ONCE);
+
+/// Runs CPU- and memory-heavy password hashing off the async thread, a few at a time.
+pub async fn hashing<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
+    let _permit = HASHING.acquire().await?;
+    Ok(tokio::task::spawn_blocking(f).await?)
+}
+
+/// One-time codes that hand a fresh session from the Google callback to the app. Each code is bound to the
+/// challenge of the client that started the sign-in, so a code that reaches anyone else (a link sent to a victim,
+/// another app catching the redirect) is useless without that client's verifier.
 #[derive(Default)]
 pub struct SignInCodes {
-    codes: Mutex<HashMap<String, (i64, i64)>>,
+    codes: Mutex<HashMap<String, Issued>>,
+}
+
+struct Issued {
+    account: i64,
+    challenge: String,
+    expires: i64,
 }
 
 impl SignInCodes {
-    pub fn issue(&self, account: i64, now: i64) -> String {
+    pub fn issue(&self, account: i64, challenge: &str, now: i64) -> String {
         let code = random_token();
         let mut map = self.codes.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (_, exp)| *exp > now);
-        map.insert(code.clone(), (account, now + CODE_TTL_MS));
+        map.retain(|_, i| i.expires > now);
+        map.insert(code.clone(), Issued { account, challenge: challenge.to_owned(), expires: now + CODE_TTL_MS });
         code
     }
 
-    pub fn redeem(&self, code: &str, now: i64) -> Option<i64> {
-        let (account, exp) = self.codes.lock().unwrap_or_else(|e| e.into_inner()).remove(code)?;
-        (exp > now).then_some(account)
+    /// Single use: the code is spent even when the verifier is wrong.
+    pub fn redeem(&self, code: &str, verifier: &str, now: i64) -> Option<i64> {
+        let i = self.codes.lock().unwrap_or_else(|e| e.into_inner()).remove(code)?;
+        (i.expires > now && pkce_challenge(verifier) == i.challenge).then_some(i.account)
     }
+}
+
+/// A client challenge must look like base64url(SHA-256(verifier)).
+pub fn valid_challenge(c: &str) -> bool {
+    c.len() == 43 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +189,8 @@ pub const APP_CALLBACK: &str = "app.sieve.inbox://auth";
 struct Pending {
     verifier: String,
     client: ClientKind,
+    /// The signing-in client's challenge; the issued code is bound to it.
+    client_challenge: String,
     created: i64,
 }
 
@@ -188,7 +218,7 @@ impl GoogleAuth {
     }
 
     /// The Google consent URL; remembers state + PKCE verifier for the callback.
-    pub fn start(&self, client: ClientKind, now: i64) -> String {
+    pub fn start(&self, client: ClientKind, client_challenge: &str, now: i64) -> String {
         let (state, verifier) = (random_token(), random_token());
         let challenge = pkce_challenge(&verifier);
         {
@@ -197,7 +227,7 @@ impl GoogleAuth {
             if map.len() >= MAX_PENDING {
                 map.clear(); // under a flood, start over rather than grow without bound
             }
-            map.insert(state.clone(), Pending { verifier, client, created: now });
+            map.insert(state.clone(), Pending { verifier, client, client_challenge: client_challenge.to_owned(), created: now });
         }
         let mut url = reqwest::Url::parse(&self.auth_url).expect("valid auth_url");
         url.query_pairs_mut()
@@ -212,10 +242,10 @@ impl GoogleAuth {
         url.into()
     }
 
-    /// Consumes `state` (single use). None if it is unknown or expired.
-    pub fn take_state(&self, state: &str, now: i64) -> Option<(String, ClientKind)> {
+    /// Consumes `state` (single use): (PKCE verifier for Google, client kind, client challenge). None if unknown or expired.
+    pub fn take_state(&self, state: &str, now: i64) -> Option<(String, ClientKind, String)> {
         let p = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(state)?;
-        (now - p.created < STATE_TTL_MS).then_some((p.verifier, p.client))
+        (now - p.created < STATE_TTL_MS).then_some((p.verifier, p.client, p.client_challenge))
     }
 
     /// Exchanges the authorization code and returns the verified identity.
@@ -255,11 +285,20 @@ pub struct AuthService {
     pub google: Option<GoogleAuth>,
     pub codes: SignInCodes,
     pub limiter: LoginLimiter,
+    /// Hashes of session tokens that just signed out, so their open live streams can end.
+    pub signed_out: tokio::sync::broadcast::Sender<String>,
 }
 
 impl AuthService {
     pub fn new(registration: bool, public_url: Option<String>, google: Option<GoogleAuth>) -> Self {
-        Self { registration, public_url, google, codes: SignInCodes::default(), limiter: LoginLimiter::default() }
+        Self {
+            registration,
+            public_url,
+            google,
+            codes: SignInCodes::default(),
+            limiter: LoginLimiter::default(),
+            signed_out: tokio::sync::broadcast::channel(64).0,
+        }
     }
 
     /// Where the browser goes after Google: `?auth_code=` / `?auth_error=` for web, `code=` / `error=` for the apps.
@@ -283,6 +322,39 @@ mod tests {
     use super::*;
     use base64::Engine;
 
+    /// Argon2 needs 19 MiB per run: only a few may run at once, however many requests arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn password_hashing_runs_a_few_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MAX: AtomicUsize = AtomicUsize::new(0);
+        let jobs = (0..16).map(|_| {
+            tokio::spawn(hashing(|| {
+                let n = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                MAX.fetch_max(n, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                NOW.fetch_sub(1, Ordering::SeqCst);
+            }))
+        });
+        for j in futures::future::join_all(jobs).await {
+            j.unwrap().unwrap();
+        }
+        assert!(MAX.load(Ordering::SeqCst) <= HASHING_AT_ONCE, "{} ran at once", MAX.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_attempt_counts_before_the_password_is_checked() {
+        let l = LoginLimiter::default();
+        for _ in 0..10 {
+            assert!(l.attempt("a@x.io", 1_000), "first ten attempts may proceed");
+        }
+        assert!(!l.attempt("a@x.io", 1_000), "the 11th waits, even before any result is known");
+        assert!(l.attempt("b@x.io", 1_000), "per email");
+        l.succeeded("a@x.io");
+        assert!(l.attempt("a@x.io", 1_000), "a correct password clears the count");
+        assert!(LoginLimiter::default().attempt("c@x.io", 1_000));
+    }
+
     #[test]
     fn password_hash_roundtrip() {
         let h = hash_password("correct horse battery").unwrap();
@@ -305,29 +377,29 @@ mod tests {
     }
 
     #[test]
-    fn limiter_blocks_after_ten_failures() {
+    fn limiter_window_passes() {
         let l = LoginLimiter::default();
         for _ in 0..10 {
-            assert!(l.allowed("a@x.io", 1_000));
-            l.failed("a@x.io", 1_000);
+            l.attempt("a@x.io", 1_000);
         }
-        assert!(!l.allowed("a@x.io", 1_000));
-        assert!(l.allowed("b@x.io", 1_000), "per email");
-        assert!(l.allowed("a@x.io", 1_000 + 15 * 60_000 + 1), "window passes");
-        l.failed("b@x.io", 1_000);
-        l.succeeded("b@x.io");
-        assert_eq!(l.failures("b@x.io", 1_000), 0);
+        assert!(!l.attempt("a@x.io", 1_000));
+        assert!(l.attempt("a@x.io", 1_000 + 15 * 60_000 + 1), "window passes");
+        assert_eq!(l.failures("a@x.io", 1_000 + 15 * 60_000 + 1), 1);
     }
 
     #[test]
     fn sign_in_codes_are_single_use_and_expire() {
         let c = SignInCodes::default();
-        let code = c.issue(7, 1_000);
-        assert_eq!(c.redeem(&code, 1_000), Some(7));
-        assert_eq!(c.redeem(&code, 1_000), None, "single use");
-        let late = c.issue(8, 1_000);
-        assert_eq!(c.redeem(&late, 1_000 + 2 * 60_000 + 1), None, "expired");
-        assert_eq!(c.redeem("unknown", 1_000), None);
+        let ch = pkce_challenge("v");
+        let code = c.issue(7, &ch, 1_000);
+        assert_eq!(c.redeem(&code, "v", 1_000), Some(7));
+        assert_eq!(c.redeem(&code, "v", 1_000), None, "single use");
+        let late = c.issue(8, &ch, 1_000);
+        assert_eq!(c.redeem(&late, "v", 1_000 + 2 * 60_000 + 1), None, "expired");
+        assert_eq!(c.redeem("unknown", "v", 1_000), None);
+        let other = c.issue(9, &ch, 1_000);
+        assert_eq!(c.redeem(&other, "w", 1_000), None, "another client's verifier");
+        assert!(valid_challenge(&ch) && !valid_challenge("short") && !valid_challenge(&format!("{}=", &ch[..42])));
     }
 
     fn jwt(claims: serde_json::Value) -> String {

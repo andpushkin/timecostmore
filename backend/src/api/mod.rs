@@ -166,6 +166,18 @@ async fn show_message(State(s): State<AppState>, Extension(me): Extension<Sessio
 
 async fn stream(State(s): State<AppState>, Extension(me): Extension<Session>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let account = me.store.account_id();
+    // Ends when this session signs out.
+    let mut signed_out = s.auth.signed_out.subscribe();
+    let mine = crate::accounts::hash_token(&me.token);
+    let ended = async move {
+        loop {
+            match signed_out.recv().await {
+                Ok(h) if h == mine => return,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                _ => {}
+            }
+        }
+    };
     let events = BroadcastStream::new(s.pipeline.subscribe()).filter_map(move |r| {
         // A lagging client skips missed events; it can backfill via GET /v1/messages.
         let (owner, m) = r.ok()?;
@@ -174,6 +186,7 @@ async fn stream(State(s): State<AppState>, Extension(me): Extension<Session>) ->
         }
         Event::default().event("message").json_data(&m).ok().map(Ok)
     });
+    let events = futures::StreamExt::take_until(events, Box::pin(ended));
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 

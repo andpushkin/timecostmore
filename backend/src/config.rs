@@ -145,6 +145,33 @@ impl Config {
 
     fn validate(&self) -> anyhow::Result<()> {
         let c = self;
+        let http_url = |name: &str, v: &str| -> anyhow::Result<()> {
+            match reqwest::Url::parse(v) {
+                Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => Ok(()),
+                _ => anyhow::bail!("{name} must be a full http(s) URL such as https://example.com, not {v:?}"),
+            }
+        };
+        if c.listen.parse::<std::net::SocketAddr>().is_err() {
+            anyhow::bail!("listen must be an address and port such as 0.0.0.0:8787, not {:?}", c.listen);
+        }
+        if let Some(u) = &c.public_url {
+            http_url("public_url", u)?;
+        }
+        http_url("ai.base_url", &c.ai.base_url)?;
+        if let Some(g) = &c.auth.google {
+            http_url("auth.google.auth_url", &g.auth_url)?;
+            http_url("auth.google.token_url", &g.token_url)?;
+        }
+        if let Some(m) = &c.matrix {
+            http_url("matrix.homeserver", &m.homeserver)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for b in &c.bridges {
+            http_url(&format!("bridges[{}].url", b.network), &b.url)?;
+            if !seen.insert(b.network.as_str()) {
+                anyhow::bail!("bridges: network {:?} is listed twice", b.network);
+            }
+        }
         if c.auth.google.is_some() && c.public_url.is_none() {
             anyhow::bail!("[auth.google] needs public_url (Google redirects back to {{public_url}}/v1/auth/google/callback)");
         }
@@ -385,6 +412,29 @@ mod tests {
         let back = c.with_setting("listen", "0.0.0.0:1").unwrap().without_setting("listen").unwrap();
         assert_eq!(back.listen, "127.0.0.1:8787", "unset returns to the default");
         assert!(c.without_setting("matrix.homeserver").is_ok(), "unsetting something that isn't set is fine");
+    }
+
+    /// Values that would make sieve panic or misbehave later are refused when set.
+    #[test]
+    fn addresses_are_checked_when_set() {
+        let c = Config::parse("").unwrap();
+        for (key, bad) in [
+            ("public_url", "sieve.example.com"),
+            ("public_url", "ftp://sieve.example.com"),
+            ("listen", "localhost"),
+            ("matrix", r#"{"homeserver":"tuwunel:8008"}"#),
+            ("ai.base_url", "api.anthropic.com"),
+        ] {
+            assert!(c.with_setting(key, bad).is_err(), "{key} = {bad} must be refused");
+        }
+        let g = c.with_setting("public_url", "https://s.example").unwrap();
+        assert!(g.with_setting("auth.google", r#"{"client_id":"c","token_url":"oauth2.googleapis.com/token"}"#).is_err());
+        let m = c.with_setting("matrix", r#"{"homeserver":"http://tuwunel:8008"}"#).unwrap();
+        assert!(m.with_setting("bridges", r#"[{"network":"whatsapp","name":"WhatsApp","url":"mautrix-whatsapp:29318"}]"#).is_err());
+        let twice = r#"[{"network":"whatsapp","name":"A","url":"http://a"},{"network":"whatsapp","name":"B","url":"http://b"}]"#;
+        let err = m.with_setting("bridges", twice).unwrap_err().to_string();
+        assert!(err.contains("whatsapp"), "duplicate networks: {err}");
+        assert!(c.with_setting("listen", "0.0.0.0:8787").is_ok() && c.with_setting("listen", "[::]:8787").is_ok());
     }
 
     #[test]
