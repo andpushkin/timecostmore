@@ -15,6 +15,8 @@ pub struct MatrixConfig {
     pub access_token: String,
     /// (MXID localpart prefix, network name), e.g. ("whatsapp_", "whatsapp").
     pub prefixes: Vec<(String, String)>,
+    /// Messages sent before this (ms) are history from before the account connected: not imported.
+    pub min_ts: i64,
 }
 
 pub fn default_prefixes() -> Vec<(String, String)> {
@@ -201,8 +203,12 @@ pub async fn handle_sync(
         *timeline = Value::Array(events);
     }
 
-    let msgs = extract(&sync, &cfg.user_id, &cfg.prefixes, names);
-    let failures = pipeline.process_many(msgs, CONCURRENCY).await.into_iter().filter_map(Result::err).collect::<Vec<_>>();
+    for (network, room) in bridged_rooms(&sync, &cfg.prefixes) {
+        store.note_chat(&network, &room, names_room(names, &sync, &room).as_deref())?;
+    }
+    let mut msgs = extract(&sync, &cfg.user_id, &cfg.prefixes, names);
+    msgs.retain(|m| m.sent_at >= cfg.min_ts);
+    let failures = pipeline.process_many(store, msgs, CONCURRENCY).await.into_iter().filter_map(Result::err).collect::<Vec<_>>();
     if let Some(e) = failures.into_iter().next() {
         return Err(e.context("processing sync batch; will retry from the previous position"));
     }
@@ -210,6 +216,73 @@ pub async fn handle_sync(
         store.kv_set(NEXT_BATCH_KEY, next)?;
     }
     Ok(())
+}
+
+/// Joined rooms with at least one bridged contact (a ghost user that isn't the bridge bot), with that network.
+pub fn bridged_rooms(sync: &Value, prefixes: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(rooms) = sync["rooms"]["join"].as_object() else { return out };
+    for (room_id, room) in rooms {
+        let events = room["state"]["events"].as_array().into_iter().flatten().chain(room["timeline"]["events"].as_array().into_iter().flatten());
+        let ghost = events
+            .flat_map(|ev| {
+                let member = (ev["type"] == "m.room.member" && ev["content"]["membership"] == "join").then(|| ev["state_key"].as_str()).flatten();
+                [member, ev["sender"].as_str()]
+            })
+            .flatten()
+            .find(|u| network_for(u, prefixes) != "matrix" && !is_bridge_bot(u, prefixes));
+        if let Some(g) = ghost {
+            out.push((network_for(g, prefixes), room_id.clone()));
+        }
+    }
+    out
+}
+
+/// Room name as far as known after learning this sync's state.
+fn names_room(names: &mut NameCache, sync: &Value, room: &str) -> Option<String> {
+    let r = &sync["rooms"]["join"][room];
+    for ev in r["state"]["events"].as_array().into_iter().flatten().chain(r["timeline"]["events"].as_array().into_iter().flatten()) {
+        names.learn(room, ev);
+    }
+    names.rooms.get(room).cloned()
+}
+
+/// Creates a Matrix user with a registration token (user-interactive auth), returning (user id, access token).
+pub async fn register_user(http: &reqwest::Client, homeserver: &str, registration_token: &str, username: &str) -> anyhow::Result<(String, String)> {
+    let url = format!("{}/_matrix/client/v3/register", homeserver.trim_end_matches('/'));
+    let mut password = [0u8; 24];
+    getrandom::fill(&mut password).expect("OS random number generator");
+    let password: String = password.iter().map(|b| format!("{b:02x}")).collect();
+    let mut body = serde_json::json!({
+        "username": username, "password": password, "inhibit_login": false,
+        "initial_device_display_name": "sieve",
+    });
+    // Up to three rounds: the initial probe, the registration token, and a dummy stage if the server asks for one.
+    for _ in 0..3 {
+        let resp = http.post(&url).json(&body).send().await?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if status.is_success() {
+            let (Some(user), Some(token)) = (v["user_id"].as_str(), v["access_token"].as_str()) else {
+                anyhow::bail!("register response without user_id/access_token");
+            };
+            return Ok((user.to_owned(), token.to_owned()));
+        }
+        if status != reqwest::StatusCode::UNAUTHORIZED || v["session"].as_str().is_none() {
+            anyhow::bail!("matrix registration failed: {status}: {}", v["error"].as_str().unwrap_or(""));
+        }
+        if let Some(err) = v["error"].as_str() {
+            anyhow::bail!("matrix registration refused: {err}");
+        }
+        let done: Vec<&str> = v["completed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let session = v["session"].clone();
+        body["auth"] = if !done.contains(&"m.login.registration_token") {
+            serde_json::json!({"type": "m.login.registration_token", "token": registration_token, "session": session})
+        } else {
+            serde_json::json!({"type": "m.login.dummy", "session": session})
+        };
+    }
+    anyhow::bail!("matrix registration did not complete")
 }
 
 /// Text for the inbox, or None for events we deliberately skip.
@@ -523,7 +596,7 @@ mod tests {
     }
 
     fn cfg(url: &str) -> MatrixConfig {
-        MatrixConfig { homeserver: url.into(), user_id: "@me:hs".into(), access_token: "t".into(), prefixes: default_prefixes() }
+        MatrixConfig { homeserver: url.into(), user_id: "@me:hs".into(), access_token: "t".into(), prefixes: default_prefixes(), min_ts: 0 }
     }
 
     #[tokio::test]
@@ -551,7 +624,7 @@ mod tests {
         let mut s = crate::model::Settings::default();
         s.default_policy = crate::model::Policy::Allow;
         store.put_settings(&s).unwrap();
-        Pipeline::new(store.clone(), Arc::new(crate::classifier::Fixed::new(Err(crate::classifier::ClassifyError::Disabled("x".into())))))
+        Pipeline::new(Arc::new(crate::classifier::Fixed::new(Err(crate::classifier::ClassifyError::Disabled("x".into())))))
     }
 
     #[tokio::test]
@@ -594,4 +667,72 @@ mod tests {
         assert!(!store.is_seen("whatsapp", "$x").unwrap());
     }
 
+
+    #[tokio::test]
+    async fn history_from_before_connecting_is_skipped() {
+        let hs = fake_hs().await;
+        let store = Store::open_memory().unwrap();
+        let pipeline = pipeline_for(&store);
+        let sync = serde_json::json!({"next_batch": "nb2", "rooms": {"join": {"!gap:hs": {"timeline": {
+            "limited": true, "prev_batch": "p1", "events": [wa_event("$e4", 4)]}}}}});
+        let c = MatrixConfig { min_ts: 3, ..cfg(&hs.url) };
+        handle_sync(&reqwest::Client::new(), &c, &store, &pipeline, &mut NameCache::default(), sync).await.unwrap();
+        let texts: Vec<String> =
+            store.list_messages(crate::model::Verdict::Shown, None, 50).unwrap().into_iter().rev().map(|m| m.msg.text).collect();
+        assert_eq!(texts, ["msg $e3", "msg $e4"], "messages sent before the account connected stay out");
+        assert_eq!(store.kv_get("matrix.next_batch").unwrap().as_deref(), Some("nb2"));
+    }
+
+    #[tokio::test]
+    async fn bridged_rooms_become_chats() {
+        let store = Store::open_memory().unwrap();
+        let pipeline = pipeline_for(&store);
+        let member = |who: &str, name: &str| serde_json::json!({"type": "m.room.member", "state_key": who, "sender": who,
+            "content": {"membership": "join", "displayname": name}});
+        let sync = serde_json::json!({"next_batch": "nb", "rooms": {"join": {
+            "!fam:hs": {"state": {"events": [
+                {"type": "m.room.name", "state_key": "", "sender": "@whatsappbot:hs", "content": {"name": "Family"}},
+                member("@whatsapp_49:hs", "Mum"), member("@me:hs", "me")]}},
+            "!tg:hs": {"timeline": {"events": [member("@telegram_7:hs", "News channel")]}},
+            "!mgmt:hs": {"state": {"events": [member("@whatsappbot:hs", "WhatsApp bridge bot")]}},
+            "!plain:hs": {"state": {"events": [member("@friend:matrix.org", "Friend")]}}
+        }}});
+        handle_sync(&reqwest::Client::new(), &cfg("http://127.0.0.1:1"), &store, &pipeline, &mut NameCache::default(), sync).await.unwrap();
+        let mut chats: Vec<(String, String, Option<String>)> =
+            store.list_chats().unwrap().into_iter().map(|c| (c.network, c.chat_id, c.name)).collect();
+        chats.sort();
+        assert_eq!(chats, [
+            ("telegram".to_owned(), "!tg:hs".to_owned(), None),
+            ("whatsapp".to_owned(), "!fam:hs".to_owned(), Some("Family".to_owned())),
+        ], "only rooms with a bridged contact are chats");
+    }
+
+    #[tokio::test]
+    async fn register_user_completes_token_flow() {
+        use axum::routing::post;
+        let app = axum::Router::new().route(
+            "/_matrix/client/v3/register",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                use axum::response::IntoResponse;
+                assert_eq!(body["username"], "sieve_1_ab");
+                match body["auth"]["type"].as_str() {
+                    None => (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({
+                        "session": "s1", "flows": [{"stages": ["m.login.registration_token"]}], "params": {}}))).into_response(),
+                    Some("m.login.registration_token") if body["auth"]["token"] == "regtok" && body["auth"]["session"] == "s1" =>
+                        axum::Json(serde_json::json!({"user_id": "@sieve_1_ab:hs", "access_token": "at", "device_id": "D"})).into_response(),
+                    _ => (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({
+                        "errcode": "M_FORBIDDEN", "error": "bad token", "session": "s1",
+                        "flows": [{"stages": ["m.login.registration_token"]}]}))).into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let (user, token) = register_user(&http, &url, "regtok", "sieve_1_ab").await.unwrap();
+        assert_eq!((user.as_str(), token.as_str()), ("@sieve_1_ab:hs", "at"));
+        let err = register_user(&http, &url, "wrong", "sieve_1_ab").await.unwrap_err().to_string();
+        assert!(err.contains("bad token"), "{err}");
+    }
 }

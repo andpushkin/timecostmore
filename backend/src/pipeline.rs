@@ -8,37 +8,38 @@ use tokio::sync::broadcast;
 
 pub use crate::model::Outcome;
 
+/// Shared by all accounts; each call names the account's [`Store`].
 pub struct Pipeline {
-    store: Store,
     classifier: Arc<dyn Classifier>,
-    tx: broadcast::Sender<StoredMessage>,
+    tx: broadcast::Sender<(i64, StoredMessage)>,
 }
 
 impl Pipeline {
-    pub fn new(store: Store, classifier: Arc<dyn Classifier>) -> Self {
-        let (tx, _) = broadcast::channel(256);
-        Self { store, classifier, tx }
+    pub fn new(classifier: Arc<dyn Classifier>) -> Self {
+        let (tx, _) = broadcast::channel(1024);
+        Self { classifier, tx }
     }
 
-    /// Live feed of newly *shown* messages.
-    pub fn subscribe(&self) -> broadcast::Receiver<StoredMessage> {
+    /// Live feed of newly *shown* messages of every account, tagged with the account id.
+    /// Consumers must filter by account.
+    pub fn subscribe(&self) -> broadcast::Receiver<(i64, StoredMessage)> {
         self.tx.subscribe()
     }
 
-    /// Owner override: show a hidden message and push it to live clients.
-    pub fn show(&self, id: i64) -> anyhow::Result<Option<StoredMessage>> {
-        let m = self.store.show_message(id)?;
+    /// The account overrides the AI: show a hidden message and push it to live clients.
+    pub fn show(&self, store: &Store, id: i64) -> anyhow::Result<Option<StoredMessage>> {
+        let m = store.show_message(id)?;
         if let Some(m) = &m {
-            let _ = self.tx.send(m.clone());
+            let _ = self.tx.send((store.account_id(), m.clone()));
         }
         Ok(m)
     }
 
     /// Processes up to `concurrency` messages at once; results are in input order.
-    pub async fn process_many(&self, msgs: Vec<IncomingMessage>, concurrency: usize) -> Vec<anyhow::Result<Outcome>> {
+    pub async fn process_many(&self, store: &Store, msgs: Vec<IncomingMessage>, concurrency: usize) -> Vec<anyhow::Result<Outcome>> {
         use futures::StreamExt;
         futures::stream::iter(msgs)
-            .map(|m| self.process(m))
+            .map(|m| self.process(store, m))
             .buffered(concurrency.max(1))
             .collect()
             .await
@@ -46,14 +47,14 @@ impl Pipeline {
 
     /// Nothing is persisted until the very end, in one transaction: a crash or error
     /// anywhere before that leaves the message unseen, so a replay processes it again.
-    pub async fn process(&self, m: IncomingMessage) -> anyhow::Result<Outcome> {
-        if self.store.is_seen(&m.network, &m.external_id)? {
+    pub async fn process(&self, store: &Store, m: IncomingMessage) -> anyhow::Result<Outcome> {
+        if store.is_seen(&m.network, &m.external_id)? {
             return Ok(Outcome::Duplicate);
         }
-        let settings = self.store.settings()?;
+        let settings = store.settings()?;
         let policy = crate::policy::resolve(
-            self.store.rule_policy(Scope::Sender, &m.network, &m.sender_id)?,
-            self.store.rule_policy(Scope::Chat, &m.network, &m.chat_id)?,
+            store.rule_policy(Scope::Sender, &m.network, &m.sender_id)?,
+            store.rule_policy(Scope::Chat, &m.network, &m.chat_id)?,
             settings.default_policy,
         );
 
@@ -75,11 +76,11 @@ impl Pipeline {
             },
         };
 
-        let out = self.store.commit(&m, commit)?;
+        let out = store.commit(&m, commit)?;
         if let Outcome::Stored(stored) = &out {
             if stored.verdict == Verdict::Shown {
                 // No subscribers is fine.
-                let _ = self.tx.send(stored.clone());
+                let _ = self.tx.send((store.account_id(), stored.clone()));
             }
         }
         Ok(out)
@@ -96,7 +97,7 @@ mod tests {
         let store = Store::open_memory().unwrap();
         store.put_settings(&Settings { default_policy: default, ai_instructions: "only urgent".into() }).unwrap();
         let fixed = Arc::new(Fixed::new(result));
-        let p = Pipeline::new(store.clone(), fixed.clone());
+        let p = Pipeline::new(fixed.clone());
         (store, fixed, p)
     }
 
@@ -108,11 +109,11 @@ mod tests {
     async fn allow_shows_without_ai() {
         let (store, ai, p) = setup(Policy::Allow, hide());
         let mut rx = p.subscribe();
-        let out = p.process(msg("whatsapp", "e1", "c", "alice", "hi")).await.unwrap();
+        let out = p.process(&store, msg("whatsapp", "e1", "c", "alice", "hi")).await.unwrap();
         let Outcome::Stored(m) = out else { panic!("expected stored, got {out:?}") };
         assert_eq!((m.verdict, m.policy, m.ai_status), (Verdict::Shown, Policy::Allow, AiStatus::None));
         assert_eq!(ai.calls(), 0);
-        assert_eq!(rx.try_recv().unwrap().id, m.id);
+        assert_eq!(rx.try_recv().unwrap().1.id, m.id);
         assert_eq!(store.list_senders().unwrap()[0].message_count, 1);
     }
 
@@ -120,7 +121,7 @@ mod tests {
     async fn block_stores_nothing() {
         let (store, ai, p) = setup(Policy::Block, hide());
         let mut rx = p.subscribe();
-        assert_eq!(p.process(msg("telegram", "e1", "c", "spam", "buy")).await.unwrap(), Outcome::Blocked);
+        assert_eq!(p.process(&store, msg("telegram", "e1", "c", "spam", "buy")).await.unwrap(), Outcome::Blocked);
         assert!(store.list_messages(Verdict::Shown, None, 50).unwrap().is_empty());
         assert!(store.list_messages(Verdict::Hidden, None, 50).unwrap().is_empty());
         assert_eq!(store.list_senders().unwrap()[0].blocked_count, 1);
@@ -132,7 +133,7 @@ mod tests {
     async fn ai_hide() {
         let (store, ai, p) = setup(Policy::Ai, hide());
         let mut rx = p.subscribe();
-        let Outcome::Stored(m) = p.process(msg("whatsapp", "e1", "c", "shop", "SALE")).await.unwrap() else {
+        let Outcome::Stored(m) = p.process(&store, msg("whatsapp", "e1", "c", "shop", "SALE")).await.unwrap() else {
             panic!()
         };
         assert_eq!((m.verdict, m.ai_status), (Verdict::Hidden, AiStatus::Ok));
@@ -144,8 +145,8 @@ mod tests {
 
     #[tokio::test]
     async fn ai_show() {
-        let (_, _, p) = setup(Policy::Ai, Ok(Decision { show: true, reason: "asks a question".into() }));
-        let Outcome::Stored(m) = p.process(msg("whatsapp", "e1", "c", "boss", "call me")).await.unwrap() else {
+        let (store, _, p) = setup(Policy::Ai, Ok(Decision { show: true, reason: "asks a question".into() }));
+        let Outcome::Stored(m) = p.process(&store, msg("whatsapp", "e1", "c", "boss", "call me")).await.unwrap() else {
             panic!()
         };
         assert_eq!((m.verdict, m.ai_status), (Verdict::Shown, AiStatus::Ok));
@@ -153,20 +154,20 @@ mod tests {
 
     #[tokio::test]
     async fn ai_error_fails_open() {
-        let (_, _, p) = setup(Policy::Ai, Err(ClassifyError::Http("timeout".into())));
+        let (store, _, p) = setup(Policy::Ai, Err(ClassifyError::Http("timeout".into())));
         let mut rx = p.subscribe();
-        let Outcome::Stored(m) = p.process(msg("whatsapp", "e1", "c", "mom", "call me")).await.unwrap() else {
+        let Outcome::Stored(m) = p.process(&store, msg("whatsapp", "e1", "c", "mom", "call me")).await.unwrap() else {
             panic!()
         };
         assert_eq!((m.verdict, m.ai_status), (Verdict::Shown, AiStatus::Unavailable));
-        assert_eq!(rx.try_recv().unwrap().id, m.id);
+        assert_eq!(rx.try_recv().unwrap().1.id, m.id);
     }
 
     #[tokio::test]
     async fn duplicate_ignored() {
         let (store, ai, p) = setup(Policy::Ai, hide());
-        p.process(msg("whatsapp", "e1", "c", "a", "x")).await.unwrap();
-        assert_eq!(p.process(msg("whatsapp", "e1", "c", "a", "x")).await.unwrap(), Outcome::Duplicate);
+        p.process(&store, msg("whatsapp", "e1", "c", "a", "x")).await.unwrap();
+        assert_eq!(p.process(&store, msg("whatsapp", "e1", "c", "a", "x")).await.unwrap(), Outcome::Duplicate);
         assert_eq!(store.list_messages(Verdict::Hidden, None, 50).unwrap().len(), 1);
         assert_eq!(ai.calls(), 1, "duplicates must not cost an AI call");
         assert_eq!(store.list_senders().unwrap()[0].message_count, 1);
@@ -187,27 +188,27 @@ mod tests {
     #[tokio::test]
     async fn crash_mid_classify_does_not_lose_message() {
         let store = Store::open_memory().unwrap();
-        let hung = Arc::new(Pipeline::new(store.clone(), Arc::new(Slow(std::time::Duration::from_secs(3600)))));
+        let hung = Arc::new(Pipeline::new(Arc::new(Slow(std::time::Duration::from_secs(3600)))));
         let task = tokio::spawn({
-            let hung = hung.clone();
-            async move { hung.process(msg("whatsapp", "e1", "c", "mom", "call me")).await }
+            let (hung, store2) = (hung.clone(), store.clone());
+            async move { hung.process(&store2, msg("whatsapp", "e1", "c", "mom", "call me")).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         task.abort(); // process dies while waiting for the AI
         let _ = task.await;
 
-        let restarted = Pipeline::new(store.clone(), Arc::new(Fixed::new(hide())));
-        let out = restarted.process(msg("whatsapp", "e1", "c", "mom", "call me")).await.unwrap();
+        let restarted = Pipeline::new(Arc::new(Fixed::new(hide())));
+        let out = restarted.process(&store, msg("whatsapp", "e1", "c", "mom", "call me")).await.unwrap();
         assert!(matches!(out, Outcome::Stored(_)), "replayed message must be processed, got {out:?}");
     }
 
     #[tokio::test]
     async fn process_many_runs_concurrently_and_keeps_order() {
         let store = Store::open_memory().unwrap();
-        let p = Pipeline::new(store, Arc::new(Slow(std::time::Duration::from_millis(300))));
+        let p = Pipeline::new(Arc::new(Slow(std::time::Duration::from_millis(300))));
         let msgs: Vec<_> = (0..4).map(|i| msg("w", &format!("e{i}"), "c", "a", "x")).collect();
         let started = std::time::Instant::now();
-        let outs = p.process_many(msgs, 4).await;
+        let outs = p.process_many(&store, msgs, 4).await;
         assert!(started.elapsed() < std::time::Duration::from_millis(900), "took {:?}", started.elapsed());
         let ids: Vec<String> = outs
             .into_iter()
@@ -222,8 +223,8 @@ mod tests {
     #[tokio::test]
     async fn same_message_twice_in_one_batch_stored_once() {
         let store = Store::open_memory().unwrap();
-        let p = Pipeline::new(store.clone(), Arc::new(Slow(std::time::Duration::from_millis(50))));
-        let outs = p.process_many(vec![msg("w", "e1", "c", "a", "x"), msg("w", "e1", "c", "a", "x")], 4).await;
+        let p = Pipeline::new(Arc::new(Slow(std::time::Duration::from_millis(50))));
+        let outs = p.process_many(&store, vec![msg("w", "e1", "c", "a", "x"), msg("w", "e1", "c", "a", "x")], 4).await;
         let stored = outs.iter().filter(|o| matches!(o, Ok(Outcome::Stored(_)))).count();
         assert_eq!(stored, 1);
         assert_eq!(store.list_messages(Verdict::Shown, None, 50).unwrap().len(), 1);
@@ -236,10 +237,27 @@ mod tests {
         let r = |scope, key: &str, policy| Rule { scope, network: "whatsapp".into(), key: key.into(), policy, label: None };
         store.upsert_rule(&r(Scope::Chat, "family", Policy::Block)).unwrap();
         store.upsert_rule(&r(Scope::Sender, "mom", Policy::Allow)).unwrap();
-        let Outcome::Stored(m) = p.process(msg("whatsapp", "e1", "family", "mom", "dinner?")).await.unwrap() else {
+        let Outcome::Stored(m) = p.process(&store, msg("whatsapp", "e1", "family", "mom", "dinner?")).await.unwrap() else {
             panic!()
         };
         assert_eq!((m.verdict, m.policy), (Verdict::Shown, Policy::Allow));
-        assert_eq!(p.process(msg("whatsapp", "e2", "family", "uncle", "meme")).await.unwrap(), Outcome::Blocked);
+        assert_eq!(p.process(&store, msg("whatsapp", "e2", "family", "uncle", "meme")).await.unwrap(), Outcome::Blocked);
+    }
+
+    #[tokio::test]
+    async fn live_events_carry_account() {
+        let db = crate::store::Db::open_memory().unwrap();
+        let (a, b) = (db.account(7), db.account(8));
+        b.put_settings(&Settings { default_policy: Policy::Allow, ai_instructions: String::new() }).unwrap();
+        a.put_settings(&Settings { default_policy: Policy::Allow, ai_instructions: String::new() }).unwrap();
+        let p = Pipeline::new(Arc::new(Fixed::new(hide())));
+        let mut rx = p.subscribe();
+        p.process(&b, msg("whatsapp", "e1", "c", "x", "hi")).await.unwrap();
+        let (acct, m) = rx.try_recv().unwrap();
+        assert_eq!((acct, m.msg.text.as_str()), (8, "hi"));
+        let Outcome::Stored(hidden) = p.process(&a, msg("whatsapp", "e2", "c", "x", "yo")).await.unwrap() else { panic!() };
+        rx.try_recv().unwrap();
+        assert!(p.show(&b, hidden.id).unwrap().is_none(), "B cannot show A's message");
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -2,15 +2,16 @@ use sieve::api::{AppState, router, with_web};
 use sieve::classifier::claude::ClaudeClassifier;
 use sieve::classifier::{Classifier, ClassifyError, Fixed};
 use sieve::config::Config;
-use sieve::connectors::matrix;
 use sieve::model::now_ms;
 use sieve::pipeline::Pipeline;
-use sieve::store::Store;
+use sieve::auth::{AuthService, GoogleAuth};
+use sieve::networks::Networks;
+use sieve::store::Db;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
-// Single owner, low traffic: a single-threaded runtime keeps RSS and thread count minimal.
+// Few accounts, low traffic: a single-threaded runtime keeps RSS and thread count minimal.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -20,7 +21,7 @@ async fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).unwrap_or_else(|| "sieve.toml".into());
     let cfg = Config::load(&path)?;
     let secrets = cfg.secrets(|k| std::env::var(k).ok())?;
-    let store = Store::open(&cfg.db_path)?;
+    let db = Db::open(&cfg.db_path)?;
 
     let classifier: Arc<dyn Classifier> = match secrets.anthropic_api_key {
         Some(key) => {
@@ -32,21 +33,25 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(Fixed::new(Err(ClassifyError::Disabled("ANTHROPIC_API_KEY not set".into()))))
         }
     };
-    let pipeline = Arc::new(Pipeline::new(store.clone(), classifier));
+    let pipeline = Arc::new(Pipeline::new(classifier));
 
-    if let Some(token) = secrets.matrix_access_token.clone() {
-        if let Some(mcfg) = cfg.matrix_config(token) {
-            tokio::spawn(matrix::run(mcfg, store.clone(), pipeline.clone()));
+    let google = match (&cfg.auth.google, secrets.google_client_secret, &cfg.public_url) {
+        (Some(g), Some(secret), Some(public)) => {
+            tracing::info!("Google sign-in enabled");
+            Some(GoogleAuth::new(g.client_id.clone(), secret, g.auth_url.clone(), g.token_url.clone(), public))
         }
-    }
+        _ => None,
+    };
+    let auth = Arc::new(AuthService::new(cfg.auth.registration, cfg.public_url.clone(), google));
+    let networks = Arc::new(Networks::disabled());
 
     let retention_ms = i64::from(cfg.hidden_retention_days) * 86_400_000;
-    let purge_store = store.clone();
+    let purge_db = db.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tick.tick().await;
-            match purge_store.purge_hidden_older_than(now_ms() - retention_ms) {
+            match purge_db.purge_hidden_older_than(now_ms() - retention_ms) {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(purged = n, "purged old hidden messages"),
                 Err(e) => tracing::error!(error = %e, "purge failed"),
@@ -54,12 +59,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let mut app = router(AppState {
-        store,
-        pipeline,
-        api_token: secrets.api_token,
-        ingest_token: secrets.ingest_token,
-    });
+    let mut app = router(AppState { db, pipeline, auth, networks });
     match cfg.web_root.as_deref().map(std::path::Path::new) {
         Some(root) if root.join("index.html").is_file() => {
             tracing::info!(root = %root.display(), "serving web app at /");

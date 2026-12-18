@@ -24,6 +24,16 @@ pub enum Scope {
     Chat,
 }
 
+/// A conversation (direct chat, group or channel) on a network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Chat {
+    pub network: String,
+    pub chat_id: String,
+    pub name: Option<String>,
+    pub last_seen: i64,
+    pub message_count: i64,
+}
+
 /// Final placement of a stored message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

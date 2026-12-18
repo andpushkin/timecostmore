@@ -1,24 +1,54 @@
-//! SQLite persistence. Single owner, low write rate: one connection behind a mutex.
+//! SQLite persistence. Many accounts, low write rate: one connection behind a mutex.
+//!
+//! [`Db`] is the shared database; [`Store`] is a handle scoped to one account, and every
+//! query it runs is restricted to that account.
 
 use crate::model::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
-pub struct Store {
+pub struct Db {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// One account's view of the database.
+#[derive(Clone)]
+pub struct Store {
+    db: Db,
+    account: i64,
+}
+
+const SCHEMA_VERSION: i64 = 2;
+
 const SCHEMA: &str = r#"
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT UNIQUE COLLATE NOCASE,
+    password_hash TEXT,
+    google_sub TEXT UNIQUE,
+    name TEXT,
+    created_at INTEGER NOT NULL,
+    matrix_user_id TEXT,
+    matrix_access_token TEXT,
+    matrix_created_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account_id);
+CREATE TABLE IF NOT EXISTS ingest_tokens (
+    token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL UNIQUE, created_at INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS seen (
-    network TEXT NOT NULL, external_id TEXT NOT NULL,
-    PRIMARY KEY (network, external_id)
+    account_id INTEGER NOT NULL, network TEXT NOT NULL, external_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, network, external_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL,
     network TEXT NOT NULL, external_id TEXT NOT NULL,
     chat_id TEXT NOT NULL, chat_name TEXT,
     sender_id TEXT NOT NULL, sender_name TEXT,
@@ -27,25 +57,32 @@ CREATE TABLE IF NOT EXISTS messages (
     ai_status TEXT NOT NULL, ai_reason TEXT,
     received_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS messages_verdict_id ON messages (verdict, id DESC);
+CREATE INDEX IF NOT EXISTS messages_account_verdict_id ON messages (account_id, verdict, id DESC);
+CREATE INDEX IF NOT EXISTS messages_verdict_received ON messages (verdict, received_at);
 CREATE TABLE IF NOT EXISTS senders (
-    network TEXT NOT NULL, sender_id TEXT NOT NULL,
+    account_id INTEGER NOT NULL, network TEXT NOT NULL, sender_id TEXT NOT NULL,
     display_name TEXT, last_seen INTEGER NOT NULL,
     message_count INTEGER NOT NULL DEFAULT 0,
     blocked_count INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (network, sender_id)
+    PRIMARY KEY (account_id, network, sender_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chats (
+    account_id INTEGER NOT NULL, network TEXT NOT NULL, chat_id TEXT NOT NULL,
+    name TEXT, last_seen INTEGER NOT NULL,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, network, chat_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS rules (
-    scope TEXT NOT NULL, network TEXT NOT NULL, key TEXT NOT NULL,
+    account_id INTEGER NOT NULL, scope TEXT NOT NULL, network TEXT NOT NULL, key TEXT NOT NULL,
     policy TEXT NOT NULL, label TEXT,
-    PRIMARY KEY (scope, network, key)
+    PRIMARY KEY (account_id, scope, network, key)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 "#;
 
 const SETTINGS_KEY: &str = "settings";
 
-fn parse<T: std::str::FromStr<Err = String>>(idx: usize, s: String) -> rusqlite::Result<T> {
+pub(crate) fn parse<T: std::str::FromStr<Err = String>>(idx: usize, s: String) -> rusqlite::Result<T> {
     s.parse().map_err(|e: String| {
         rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, e.into())
     })
@@ -76,6 +113,7 @@ const MESSAGE_COLS: &str = "id, network, external_id, chat_id, chat_name, sender
 
 fn insert_message(
     conn: &Connection,
+    account: i64,
     m: &IncomingMessage,
     verdict: Verdict,
     policy: Policy,
@@ -84,10 +122,10 @@ fn insert_message(
 ) -> anyhow::Result<StoredMessage> {
     let received_at = now_ms();
     conn.execute(
-        "INSERT INTO messages (network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO messages (account_id, network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         rusqlite::params![
-            m.network, m.external_id, m.chat_id, m.chat_name, m.sender_id, m.sender_name, m.text, m.sent_at,
+            account, m.network, m.external_id, m.chat_id, m.chat_name, m.sender_id, m.sender_name, m.text, m.sent_at,
             verdict.as_str(), policy.as_str(), ai_status.as_str(), ai_reason, received_at
         ],
     )?;
@@ -102,22 +140,34 @@ fn insert_message(
     })
 }
 
-fn touch_sender(conn: &Connection, m: &IncomingMessage, blocked: bool) -> anyhow::Result<()> {
+fn touch_sender(conn: &Connection, account: i64, m: &IncomingMessage, blocked: bool) -> anyhow::Result<()> {
     let (msg_inc, blk_inc) = if blocked { (0, 1) } else { (1, 0) };
     conn.execute(
-        "INSERT INTO senders (network, sender_id, display_name, last_seen, message_count, blocked_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (network, sender_id) DO UPDATE SET
+        "INSERT INTO senders (account_id, network, sender_id, display_name, last_seen, message_count, blocked_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (account_id, network, sender_id) DO UPDATE SET
            display_name = COALESCE(excluded.display_name, senders.display_name),
            last_seen = excluded.last_seen,
            message_count = senders.message_count + excluded.message_count,
            blocked_count = senders.blocked_count + excluded.blocked_count",
-        rusqlite::params![m.network, m.sender_id, m.sender_name, now_ms(), msg_inc, blk_inc],
+        rusqlite::params![account, m.network, m.sender_id, m.sender_name, now_ms(), msg_inc, blk_inc],
     )?;
     Ok(())
 }
 
-impl Store {
+fn touch_chat(conn: &Connection, account: i64, network: &str, chat_id: &str, name: Option<&str>, counted: i64) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO chats (account_id, network, chat_id, name, last_seen, message_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (account_id, network, chat_id) DO UPDATE SET
+           name = COALESCE(excluded.name, chats.name),
+           last_seen = MAX(chats.last_seen, excluded.last_seen),
+           message_count = chats.message_count + excluded.message_count",
+        rusqlite::params![account, network, chat_id, name, now_ms(), counted],
+    )?;
+    Ok(())
+}
+
+impl Db {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         Self::init(Connection::open(path)?)
     }
@@ -127,44 +177,91 @@ impl Store {
     }
 
     fn init(conn: Connection) -> anyhow::Result<Self> {
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let has_tables: bool =
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages')", [], |r| r.get(0))?;
+        if version == 0 && has_tables {
+            anyhow::bail!(
+                "this database was created by an older single-owner version of sieve; move it aside (sieve will create a new one)"
+            );
+        }
+        if version > SCHEMA_VERSION {
+            anyhow::bail!("database schema v{version} is newer than this sieve (v{SCHEMA_VERSION})");
+        }
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         // A panic while holding the lock can't leave SQLite inconsistent; keep serving.
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A handle that only sees `account`'s data.
+    pub fn account(&self, account: i64) -> Store {
+        Store { db: self.clone(), account }
+    }
+
+    /// Deletes hidden messages (of every account) received before `cutoff_ms`. Shown messages are kept.
+    pub fn purge_hidden_older_than(&self, cutoff_ms: i64) -> anyhow::Result<usize> {
+        Ok(self.lock().execute("DELETE FROM messages WHERE verdict = 'hidden' AND received_at < ?1", [cutoff_ms])?)
+    }
+}
+
+impl Store {
+    /// Test/dev helper: a fresh in-memory database, viewed as account 1.
+    pub fn open_memory() -> anyhow::Result<Self> {
+        Ok(Db::open_memory()?.account(1))
+    }
+
+    pub fn account_id(&self) -> i64 {
+        self.account
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock()
+    }
+
     pub fn is_seen(&self, network: &str, external_id: &str) -> anyhow::Result<bool> {
-        use rusqlite::OptionalExtension;
         let hit: Option<i64> = self
             .lock()
-            .query_row("SELECT 1 FROM seen WHERE network = ?1 AND external_id = ?2", (network, external_id), |r| r.get(0))
+            .query_row(
+                "SELECT 1 FROM seen WHERE account_id = ?1 AND network = ?2 AND external_id = ?3",
+                (self.account, network, external_id),
+                |r| r.get(0),
+            )
             .optional()?;
         Ok(hit.is_some())
     }
 
-    /// Atomically: mark seen, update sender counters, store the message (unless blocked).
+    /// Atomically: mark seen, update sender/chat counters, store the message (unless blocked).
     /// Returns `Duplicate` without changing anything if the message was already committed.
     pub fn commit(&self, m: &IncomingMessage, c: Commit) -> anyhow::Result<Outcome> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let fresh = tx.execute(
-            "INSERT OR IGNORE INTO seen (network, external_id) VALUES (?1, ?2)",
-            (&m.network, &m.external_id),
+            "INSERT OR IGNORE INTO seen (account_id, network, external_id) VALUES (?1, ?2, ?3)",
+            (self.account, &m.network, &m.external_id),
         )?;
         if fresh == 0 {
             return Ok(Outcome::Duplicate); // tx dropped = rolled back (nothing written)
         }
         let out = match c {
             Commit::Blocked => {
-                touch_sender(&tx, m, true)?;
+                touch_sender(&tx, self.account, m, true)?;
+                touch_chat(&tx, self.account, &m.network, &m.chat_id, m.chat_name.as_deref(), 0)?;
                 Outcome::Blocked
             }
             Commit::Message { verdict, policy, ai_status, ai_reason } => {
-                touch_sender(&tx, m, false)?;
-                Outcome::Stored(insert_message(&tx, m, verdict, policy, ai_status, ai_reason.as_deref())?)
+                touch_sender(&tx, self.account, m, false)?;
+                touch_chat(&tx, self.account, &m.network, &m.chat_id, m.chat_name.as_deref(), 1)?;
+                Outcome::Stored(insert_message(&tx, self.account, m, verdict, policy, ai_status, ai_reason.as_deref())?)
             }
         };
         tx.commit()?;
@@ -180,7 +277,7 @@ impl Store {
         ai_status: AiStatus,
         ai_reason: Option<&str>,
     ) -> anyhow::Result<StoredMessage> {
-        insert_message(&self.lock(), m, verdict, policy, ai_status, ai_reason)
+        insert_message(&self.lock(), self.account, m, verdict, policy, ai_status, ai_reason)
     }
 
     #[cfg(test)]
@@ -190,16 +287,19 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn touch_sender(&self, m: &IncomingMessage, blocked: bool) -> anyhow::Result<()> {
-        touch_sender(&self.lock(), m, blocked)
+        touch_sender(&self.lock(), self.account, m, blocked)
     }
 
-    /// Moves a message to the inbox (owner overrode the AI). None if no such message.
+    /// Moves one of this account's messages to the inbox. None if it has no such message.
     pub fn show_message(&self, id: i64) -> anyhow::Result<Option<StoredMessage>> {
-        use rusqlite::OptionalExtension;
         let conn = self.lock();
-        conn.execute("UPDATE messages SET verdict = 'shown' WHERE id = ?1", [id])?;
+        conn.execute("UPDATE messages SET verdict = 'shown' WHERE id = ?1 AND account_id = ?2", (id, self.account))?;
         Ok(conn
-            .query_row(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"), [id], row_to_message)
+            .query_row(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1 AND account_id = ?2"),
+                (id, self.account),
+                row_to_message,
+            )
             .optional()?)
     }
 
@@ -207,18 +307,19 @@ impl Store {
     pub fn list_messages(&self, view: Verdict, before: Option<i64>, limit: u32) -> anyhow::Result<Vec<StoredMessage>> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {MESSAGE_COLS} FROM messages WHERE verdict = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
+            "SELECT {MESSAGE_COLS} FROM messages WHERE account_id = ?1 AND verdict = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4"
         ))?;
-        let rows = stmt.query_map((view.as_str(), before.unwrap_or(i64::MAX), limit), row_to_message)?;
+        let rows = stmt.query_map((self.account, view.as_str(), before.unwrap_or(i64::MAX), limit), row_to_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn list_senders(&self) -> anyhow::Result<Vec<Sender>> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT network, sender_id, display_name, last_seen, message_count, blocked_count FROM senders ORDER BY last_seen DESC",
+            "SELECT network, sender_id, display_name, last_seen, message_count, blocked_count FROM senders
+             WHERE account_id = ?1 ORDER BY last_seen DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([self.account], |r| {
             Ok(Sender {
                 network: r.get(0)?,
                 sender_id: r.get(1)?,
@@ -231,27 +332,45 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Records a chat seen on a network (e.g. a bridged room), without counting a message.
+    pub fn note_chat(&self, network: &str, chat_id: &str, name: Option<&str>) -> anyhow::Result<()> {
+        touch_chat(&self.lock(), self.account, network, chat_id, name, 0)
+    }
+
+    pub fn list_chats(&self) -> anyhow::Result<Vec<Chat>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT network, chat_id, name, last_seen, message_count FROM chats WHERE account_id = ?1 ORDER BY last_seen DESC",
+        )?;
+        let rows = stmt.query_map([self.account], |r| {
+            Ok(Chat { network: r.get(0)?, chat_id: r.get(1)?, name: r.get(2)?, last_seen: r.get(3)?, message_count: r.get(4)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn upsert_rule(&self, r: &Rule) -> anyhow::Result<()> {
         self.lock().execute(
-            "INSERT INTO rules (scope, network, key, policy, label) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (scope, network, key) DO UPDATE SET policy = excluded.policy, label = excluded.label",
-            (r.scope.as_str(), &r.network, &r.key, r.policy.as_str(), &r.label),
+            "INSERT INTO rules (account_id, scope, network, key, policy, label) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (account_id, scope, network, key) DO UPDATE SET policy = excluded.policy, label = excluded.label",
+            (self.account, r.scope.as_str(), &r.network, &r.key, r.policy.as_str(), &r.label),
         )?;
         Ok(())
     }
 
     pub fn delete_rule(&self, scope: Scope, network: &str, key: &str) -> anyhow::Result<bool> {
         let n = self.lock().execute(
-            "DELETE FROM rules WHERE scope = ?1 AND network = ?2 AND key = ?3",
-            (scope.as_str(), network, key),
+            "DELETE FROM rules WHERE account_id = ?1 AND scope = ?2 AND network = ?3 AND key = ?4",
+            (self.account, scope.as_str(), network, key),
         )?;
         Ok(n > 0)
     }
 
     pub fn list_rules(&self) -> anyhow::Result<Vec<Rule>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare_cached("SELECT scope, network, key, policy, label FROM rules ORDER BY network, scope, key")?;
-        let rows = stmt.query_map([], |r| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT scope, network, key, policy, label FROM rules WHERE account_id = ?1 ORDER BY network, scope, key",
+        )?;
+        let rows = stmt.query_map([self.account], |r| {
             Ok(Rule {
                 scope: parse(0, r.get(0)?)?,
                 network: r.get(1)?,
@@ -264,12 +383,11 @@ impl Store {
     }
 
     pub fn rule_policy(&self, scope: Scope, network: &str, key: &str) -> anyhow::Result<Option<Policy>> {
-        use rusqlite::OptionalExtension;
         let conn = self.lock();
         let p: Option<String> = conn
             .query_row(
-                "SELECT policy FROM rules WHERE scope = ?1 AND network = ?2 AND key = ?3",
-                (scope.as_str(), network, key),
+                "SELECT policy FROM rules WHERE account_id = ?1 AND scope = ?2 AND network = ?3 AND key = ?4",
+                (self.account, scope.as_str(), network, key),
                 |r| r.get(0),
             )
             .optional()?;
@@ -287,25 +405,20 @@ impl Store {
         self.kv_set(SETTINGS_KEY, &serde_json::to_string(s)?)
     }
 
+    fn kv_key(&self, key: &str) -> String {
+        format!("acct:{}:{key}", self.account)
+    }
+
     pub fn kv_get(&self, key: &str) -> anyhow::Result<Option<String>> {
-        use rusqlite::OptionalExtension;
-        Ok(self.lock().query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        Ok(self.lock().query_row("SELECT value FROM kv WHERE key = ?1", [self.kv_key(key)], |r| r.get(0)).optional()?)
     }
 
     pub fn kv_set(&self, key: &str, value: &str) -> anyhow::Result<()> {
         self.lock().execute(
             "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            (key, value),
+            (self.kv_key(key), value),
         )?;
         Ok(())
-    }
-
-    /// Deletes hidden messages received before `cutoff_ms`. Shown messages are kept.
-    pub fn purge_hidden_older_than(&self, cutoff_ms: i64) -> anyhow::Result<usize> {
-        Ok(self.lock().execute(
-            "DELETE FROM messages WHERE verdict = 'hidden' AND received_at < ?1",
-            [cutoff_ms],
-        )?)
     }
 }
 
@@ -420,10 +533,11 @@ mod tests {
 
     #[test]
     fn purge_hidden() {
-        let s = Store::open_memory().unwrap();
+        let db = Db::open_memory().unwrap();
+        let s = db.account(1);
         s.insert_message(&msg("w", "1", "c", "a", "x"), Verdict::Hidden, Policy::Ai, AiStatus::Ok, None).unwrap();
         s.insert_message(&msg("w", "2", "c", "a", "y"), Verdict::Shown, Policy::Ai, AiStatus::Ok, None).unwrap();
-        assert_eq!(s.purge_hidden_older_than(now_ms() + 1000).unwrap(), 1);
+        assert_eq!(db.purge_hidden_older_than(now_ms() + 1000).unwrap(), 1);
         assert_eq!(s.list_messages(Verdict::Shown, None, 50).unwrap().len(), 1);
         assert_eq!(s.list_messages(Verdict::Hidden, None, 50).unwrap().len(), 0);
     }
@@ -435,5 +549,78 @@ mod tests {
         s.kv_set("k", "v1").unwrap();
         s.kv_set("k", "v2").unwrap();
         assert_eq!(s.kv_get("k").unwrap().as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn accounts_are_isolated() {
+        let db = Db::open_memory().unwrap();
+        let (a, b) = (db.account(1), db.account(2));
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        let m = msg("whatsapp", "e1", "c", "alice", "hi");
+        let Outcome::Stored(stored) = a.commit(&m, c.clone()).unwrap() else { panic!() };
+        assert!(matches!(b.commit(&m, c).unwrap(), Outcome::Stored(_)), "same external id is new for another account");
+        assert!(a.is_seen("whatsapp", "e1").unwrap() && b.is_seen("whatsapp", "e1").unwrap());
+        assert!(b.show_message(stored.id).unwrap().is_none(), "B cannot touch A's message");
+        a.upsert_rule(&rule(Scope::Sender, "alice", Policy::Block)).unwrap();
+        assert!(b.list_rules().unwrap().is_empty());
+        assert_eq!(b.rule_policy(Scope::Sender, "whatsapp", "alice").unwrap(), None);
+        assert!(!b.delete_rule(Scope::Sender, "whatsapp", "alice").unwrap());
+        a.put_settings(&Settings { default_policy: Policy::Block, ai_instructions: "x".into() }).unwrap();
+        assert_eq!(b.settings().unwrap(), Settings::default());
+        a.kv_set("k", "a").unwrap();
+        assert_eq!(b.kv_get("k").unwrap(), None);
+        assert_eq!(a.list_messages(Verdict::Shown, None, 50).unwrap().len(), 1);
+        assert_eq!(b.list_messages(Verdict::Shown, None, 50).unwrap().len(), 1);
+        assert_eq!(b.list_senders().unwrap().len(), 1);
+        a.note_chat("telegram", "!room", Some("Only A")).unwrap();
+        assert!(b.list_chats().unwrap().iter().all(|c| c.chat_id != "!room"));
+        assert_ne!(a.list_messages(Verdict::Shown, None, 50).unwrap()[0].id, b.list_messages(Verdict::Shown, None, 50).unwrap()[0].id);
+    }
+
+    #[test]
+    fn chats_from_messages_and_names() {
+        let s = Store::open_memory().unwrap();
+        s.note_chat("whatsapp", "!fam", Some("Family")).unwrap();
+        s.note_chat("whatsapp", "!fam", None).unwrap();
+        let mut m = msg("whatsapp", "e1", "!fam", "mum", "dinner?");
+        m.chat_name = None;
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        s.commit(&m, c.clone()).unwrap();
+        let mut w = msg("telegram", "e2", "!work", "boss", "call me");
+        w.chat_name = Some("Work".into());
+        s.commit(&w, c).unwrap();
+        s.commit(&msg("telegram", "e3", "!work", "spam", "x"), Commit::Blocked).unwrap();
+        let chats = s.list_chats().unwrap();
+        let fam = chats.iter().find(|c| c.chat_id == "!fam").unwrap();
+        assert_eq!((fam.name.as_deref(), fam.network.as_str(), fam.message_count), (Some("Family"), "whatsapp", 1), "name kept, message counted");
+        let work = chats.iter().find(|c| c.chat_id == "!work").unwrap();
+        assert_eq!((work.name.as_deref(), work.message_count), (Some("Work"), 1), "blocked messages are not counted");
+    }
+
+    #[test]
+    fn legacy_single_owner_database_is_refused() {
+        let dir = std::env::temp_dir().join(format!("sieve-legacy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        {
+            let c = Connection::open(&dir).unwrap();
+            c.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY)").unwrap();
+        }
+        let err = Db::open(&dir).err().expect("v1 database must be refused").to_string();
+        assert!(err.contains("older single-owner"), "{err}");
+        let _ = std::fs::remove_file(&dir);
+        let fresh = std::env::temp_dir().join(format!("sieve-fresh-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&fresh);
+        Db::open(&fresh).unwrap();
+        Db::open(&fresh).expect("reopening a current database works");
+        let _ = std::fs::remove_file(&fresh);
+    }
+
+    #[test]
+    fn purge_spans_accounts() {
+        let db = Db::open_memory().unwrap();
+        for acct in [1, 2] {
+            db.account(acct).insert_message(&msg("w", "1", "c", "a", "x"), Verdict::Hidden, Policy::Ai, AiStatus::Ok, None).unwrap();
+        }
+        assert_eq!(db.purge_hidden_older_than(now_ms() + 1000).unwrap(), 2);
     }
 }

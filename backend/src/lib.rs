@@ -1,10 +1,13 @@
 //! Sieve: unified, filtered inbox backend.
 
+pub mod accounts;
 pub mod api;
+pub mod auth;
 pub mod classifier;
 pub mod config;
 pub mod connectors;
 pub mod model;
+pub mod networks;
 pub mod pipeline;
 pub mod policy;
 pub mod store;

@@ -16,8 +16,6 @@ fn sigterm_exits_cleanly_with_open_sse_stream() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_sieve"))
         .arg(&cfg)
-        .env("SIEVE_API_TOKEN", "a")
-        .env("SIEVE_INGEST_TOKEN", "b")
         .env_remove("ANTHROPIC_API_KEY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -33,7 +31,8 @@ fn sigterm_exits_cleanly_with_open_sse_stream() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
     };
-    sse.write_all(b"GET /v1/stream HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\n\r\n").unwrap();
+    let token = register(port);
+    sse.write_all(format!("GET /v1/stream HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\r\n").as_bytes()).unwrap();
     sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut buf = [0u8; 64];
     let n = sse.read(&mut buf).unwrap();
@@ -54,4 +53,20 @@ fn sigterm_exits_cleanly_with_open_sse_stream() {
     };
     assert!(status.success(), "expected clean exit, got {status:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Creates an account over plain HTTP/1.1 and returns its session token.
+fn register(port: u16) -> String {
+    let body = r#"{"email":"sig@x.io","password":"password-123"}"#;
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        c,
+        "POST /v1/auth/register HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    c.read_to_string(&mut resp).unwrap();
+    let start = resp.find("\"token\":\"").expect("token in register response") + 9;
+    resp[start..].split('"').next().unwrap().to_owned()
 }

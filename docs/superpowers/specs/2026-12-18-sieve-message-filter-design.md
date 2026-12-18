@@ -194,3 +194,68 @@ User requirement: a web frontend that shares code with the mobile app.
   nothing from third-party CDNs.
 - **Known limit:** the browser keeps the API token in local storage (flutter_secure_storage web: encrypted, with the key
   on the same origin), which is weaker than Keystore/Keychain. Serve only over HTTPS on a host you control.
+
+## 9. Addendum (2026-12-18): accounts, Google sign-in, connecting WhatsApp/Telegram from the app
+
+User requirement: people register (email + password) or sign in with Google; then, in the app, they connect their own
+WhatsApp and Telegram accounts, and choose per person and per chat/channel what happens (allow / AI / block).
+
+This turns Sieve from one owner into **many accounts on one server**. Rulings (the user asked not to be asked; each
+is a call that can be revisited):
+
+### Accounts and sessions
+- `accounts`: email (unique, case-insensitive), optional Argon2id password hash, optional Google `sub`, name,
+  Matrix user id + access token. Passwords 10–1024 chars. No email verification (non-goal for now).
+- Sessions are random 256-bit bearer tokens; only their SHA-256 is stored. 90-day expiry, extended on use when under
+  60 days remain. `POST /v1/auth/logout` deletes the session.
+- Login failures are rate-limited per email (10 per 15 min, in memory) and unknown emails cost the same Argon2 time.
+- `[auth] registration = true|false` (default true) closes sign-up on private servers; existing users can still sign in.
+- The owner API token (`SIEVE_API_TOKEN`) and the global ingest token (`SIEVE_INGEST_TOKEN`) are removed. Each account
+  can create a **forwarder token** (shown once, stored hashed, replacing the previous one) for `POST /v1/ingest`.
+
+### Google sign-in (OpenID Connect, server-side code flow)
+- `GET /v1/auth/google/start?client=web|app` → Google with `state` + PKCE (S256), scopes `openid email profile`.
+  `redirect_uri = {public_url}/v1/auth/google/callback` (must be registered in Google Cloud Console).
+- The callback exchanges the code with the client secret and reads the ID token straight from Google's token endpoint
+  over TLS, so per OIDC Core §3.1.3.7 the signature check is replaced by TLS; `iss`, `aud`, `exp` and
+  `email_verified` are checked.
+- Account match: by Google `sub`; else a new account. **If the email already belongs to a password account, sign-in is
+  refused** ("sign in with your password"): emails are not verified here, so auto-linking would let someone pre-register
+  a victim's email and keep access after the victim signs in with Google.
+- The session reaches the app through a one-time code (2 min, single use): web → `{public_url}/?auth_code=…`,
+  phone apps → `app.sieve.inbox://auth?code=…` (flutter_web_auth_2), then `POST /v1/auth/exchange`.
+
+### Connecting WhatsApp and Telegram
+- Every Sieve account gets its own Matrix user on the private Tuwunel server, created by Sieve through normal
+  registration with a registration token (`SIEVE_MATRIX_REGISTRATION_TOKEN`), lazily when the account first opens
+  "Connected accounts". Sieve runs one `/sync` loop per such account (same connector as before, account-scoped).
+- Logins go through each bridge's **provisioning API v3** (mautrix bridgev2: mautrix-whatsapp and the Go
+  mautrix-telegram), authenticated with one shared secret (`SIEVE_BRIDGE_SECRET`, ≥16 chars, set as
+  `provisioning.shared_secret` in every bridge) and `?user_id=<the account's Matrix user>`. The Matrix user id is
+  always taken from the session, never from the client; bridges also check that a login process belongs to the user.
+- Sieve proxies the generic step protocol, so the app renders whatever the bridge asks for:
+  `user_input` (form fields: phone number, code, 2FA password…), `display_and_wait` (`qr` → QR code; `code` → pairing
+  code; `emoji`/`nothing` → instructions + spinner, re-polled until the next step), `complete`. Other step types
+  (`cookies`, `webauthn`, `client_http`) are shown as unsupported; the user picks another method.
+- `[[bridges]] network, name, url` configures them; no bridges configured → the app hides the section.
+- **History:** only messages sent after the account's Matrix user was created enter the pipeline (bridges backfill
+  history into new portals; classifying it would cost money and flood the inbox). Chats are recorded from room names
+  right away, so they can be configured before anyone writes.
+
+### Choosing people and chats
+- New `chats` table (network, chat id, name, last activity, message count), filled from messages and from bridged room
+  names. `GET /v1/chats`. Rules already support `chat` scope; precedence stays sender → chat → default.
+- App: the Contacts tab becomes **People | Chats**, each row with Default / Allow / AI / Block.
+
+### Data
+- All tables gain `account_id`; every query is account-scoped. The schema is versioned (`PRAGMA user_version = 2`).
+  A database from the single-owner version is refused with a clear message (no deployments existed yet).
+
+### App
+- Sign-in screen: server URL (web: pre-filled), email + password with Sign in / Create account, Continue with Google,
+  Try the demo. Tabs: Inbox, Hidden, Contacts (People | Chats), Accounts (connected networks + connect flows),
+  Settings (default policy, AI instructions, forwarder token, sign out). With no connected network, the app opens on
+  Accounts. Demo mode fakes all of it, including a WhatsApp QR login and a Telegram phone login.
+
+### Non-goals
+Email verification, password reset, account deletion, admin UI, per-account AI keys, sending messages.

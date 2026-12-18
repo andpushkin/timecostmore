@@ -2,12 +2,10 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use sieve::api::{AppState, router, with_web};
-use sieve::classifier::{Decision, Fixed};
-use sieve::pipeline::Pipeline;
-use sieve::store::Store;
+mod common;
+
+use sieve::api::with_web;
 use std::path::PathBuf;
-use std::sync::Arc;
 use tower::ServiceExt;
 
 struct Site {
@@ -32,11 +30,7 @@ fn site(name: &str) -> Site {
 }
 
 fn app(site: &Site) -> axum::Router {
-    let store = Store::open_memory().unwrap();
-    let ai = Arc::new(Fixed::new(Ok(Decision { show: true, reason: String::new() })));
-    let pipeline = Arc::new(Pipeline::new(store.clone(), ai));
-    let state = AppState { store, pipeline, api_token: "api".into(), ingest_token: "ingest".into() };
-    with_web(router(state), &site.dir.join("web"))
+    with_web(common::app(common::Opts::default()).app, &site.dir.join("web"))
 }
 
 async fn get(app: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {

@@ -1,0 +1,215 @@
+//! REST + SSE API for the app (phones and web), and optionally the web build of that app.
+
+mod auth;
+
+use crate::auth::AuthService;
+use crate::model::*;
+use crate::networks::Networks;
+use crate::pipeline::Pipeline;
+use crate::store::{Db, Store};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Extension, Json, Router};
+use futures::Stream;
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub pipeline: Arc<Pipeline>,
+    pub auth: Arc<AuthService>,
+    pub networks: Arc<Networks>,
+}
+
+/// The signed-in account, put in request extensions by [`require_session`].
+#[derive(Clone)]
+pub struct Session {
+    pub store: Store,
+    pub token: String,
+}
+
+pub fn router(state: AppState) -> Router {
+    let signed_in = Router::new()
+        .route("/v1/me", get(auth::me))
+        .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/ingest-token", post(auth::rotate_ingest_token))
+        .route("/v1/messages", get(list_messages))
+        .route("/v1/messages/{id}/show", post(show_message))
+        .route("/v1/stream", get(stream))
+        .route("/v1/senders", get(list_senders))
+        .route("/v1/chats", get(list_chats))
+        .route("/v1/rules", get(list_rules).put(put_rule).delete(delete_rule))
+        .route("/v1/settings", get(get_settings).put(put_settings))
+        .merge(crate::networks::routes())
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_session));
+    let ingest = Router::new()
+        .route("/v1/ingest", post(ingest))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_ingest_token));
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/auth/providers", get(auth::providers))
+        .route("/v1/auth/register", post(auth::register))
+        .route("/v1/auth/login", post(auth::login))
+        .route("/v1/auth/exchange", post(auth::exchange))
+        .route("/v1/auth/google/start", get(auth::google_start))
+        .route("/v1/auth/google/callback", get(auth::google_callback))
+        .merge(signed_in)
+        .merge(ingest)
+        .with_state(state)
+}
+
+/// Serves the Flutter web build from `root` for every path the API doesn't own.
+/// Unknown page paths get `index.html` so the app can route them; unknown `/v1/*` paths stay 404.
+pub fn with_web(app: Router, root: &std::path::Path) -> Router {
+    use tower_http::services::{ServeDir, ServeFile};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    let files = ServeDir::new(root).fallback(ServeFile::new(root.join("index.html")));
+    let web = Router::new()
+        .fallback_service(files)
+        // Revalidate on every load so a new deploy isn't hidden behind a stale bundle.
+        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
+        .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")));
+    app.route("/v1/{*rest}", any(|| async { StatusCode::NOT_FOUND })).merge(web)
+}
+
+// ---------- auth middleware ----------
+
+fn bearer(req: &Request) -> Option<String> {
+    req.headers().get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::to_owned)
+}
+
+async fn require_session(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
+    let Some(token) = bearer(&req) else { return StatusCode::UNAUTHORIZED.into_response() };
+    match s.db.session_account(&token) {
+        Ok(Some(account)) => {
+            req.extensions_mut().insert(Session { store: s.db.account(account), token });
+            next.run(req).await
+        }
+        Ok(None) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+async fn require_ingest_token(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
+    let Some(token) = bearer(&req) else { return StatusCode::UNAUTHORIZED.into_response() };
+    match s.db.ingest_account(&token) {
+        Ok(Some(account)) => {
+            req.extensions_mut().insert(s.db.account(account));
+            next.run(req).await
+        }
+        Ok(None) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+// ---------- errors ----------
+
+pub struct ApiError(pub StatusCode, pub String);
+
+impl ApiError {
+    pub fn new(status: StatusCode, msg: impl Into<String>) -> Self {
+        ApiError(status, msg.into())
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        tracing::error!(error = %e, "request failed");
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({"error": self.1}))).into_response()
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+// ---------- handlers ----------
+
+async fn ingest(State(s): State<AppState>, Extension(store): Extension<Store>, Json(m): Json<IncomingMessage>) -> ApiResult<impl IntoResponse> {
+    let outcome = s.pipeline.process(&store, m).await?;
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"outcome": outcome.as_str()}))))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    view: Option<String>,
+    before: Option<i64>,
+    limit: Option<u32>,
+}
+
+async fn list_messages(Extension(me): Extension<Session>, Query(q): Query<ListQuery>) -> ApiResult<Json<Vec<StoredMessage>>> {
+    let view = match q.view.as_deref().unwrap_or("inbox") {
+        "inbox" => Verdict::Shown,
+        "hidden" => Verdict::Hidden,
+        other => return Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown view {other:?}; use inbox|hidden"))),
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    Ok(Json(me.store.list_messages(view, q.before, limit)?))
+}
+
+async fn show_message(State(s): State<AppState>, Extension(me): Extension<Session>, Path(id): Path<i64>) -> ApiResult<Json<StoredMessage>> {
+    s.pipeline.show(&me.store, id)?.map(Json).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such message".into()))
+}
+
+async fn stream(State(s): State<AppState>, Extension(me): Extension<Session>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let account = me.store.account_id();
+    let events = BroadcastStream::new(s.pipeline.subscribe()).filter_map(move |r| {
+        // A lagging client skips missed events; it can backfill via GET /v1/messages.
+        let (owner, m) = r.ok()?;
+        if owner != account {
+            return None;
+        }
+        Event::default().event("message").json_data(&m).ok().map(Ok)
+    });
+    Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn list_senders(Extension(me): Extension<Session>) -> ApiResult<Json<Vec<Sender>>> {
+    Ok(Json(me.store.list_senders()?))
+}
+
+async fn list_chats(Extension(me): Extension<Session>) -> ApiResult<Json<Vec<Chat>>> {
+    Ok(Json(me.store.list_chats()?))
+}
+
+async fn list_rules(Extension(me): Extension<Session>) -> ApiResult<Json<Vec<Rule>>> {
+    Ok(Json(me.store.list_rules()?))
+}
+
+async fn put_rule(Extension(me): Extension<Session>, Json(r): Json<Rule>) -> ApiResult<StatusCode> {
+    me.store.upsert_rule(&r)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RuleKey {
+    scope: Scope,
+    network: String,
+    key: String,
+}
+
+async fn delete_rule(Extension(me): Extension<Session>, Json(k): Json<RuleKey>) -> ApiResult<StatusCode> {
+    Ok(if me.store.delete_rule(k.scope, &k.network, &k.key)? { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND })
+}
+
+async fn get_settings(Extension(me): Extension<Session>) -> ApiResult<Json<Settings>> {
+    Ok(Json(me.store.settings()?))
+}
+
+async fn put_settings(Extension(me): Extension<Session>, Json(new): Json<Settings>) -> ApiResult<StatusCode> {
+    me.store.put_settings(&new)?;
+    Ok(StatusCode::NO_CONTENT)
+}
