@@ -554,6 +554,20 @@ impl Store {
         Ok((msgs.clone(), total - msgs.len(), last_id))
     }
 
+    /// Chats with messages waiting for a summary, the longest-waiting first.
+    pub fn digest_chats(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.network, m.chat_id FROM messages m
+             WHERE m.account_id = ?1 AND m.ai_status = 'digest' AND m.verdict = 'shown'
+               AND m.id > (SELECT COALESCE(MAX(d.to_id), 0) FROM digests d
+                           WHERE d.account_id = m.account_id AND d.network = m.network AND d.chat_id = m.chat_id)
+             GROUP BY m.network, m.chat_id ORDER BY MIN(m.id)",
+        )?;
+        let rows = stmt.query_map([self.account], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Stores a chat's summary covering its messages up to `to_id`.
     pub fn record_digest(&self, network: &str, chat_id: &str, to_id: i64, s: &crate::classifier::Summary) -> anyhow::Result<Digest> {
         let conn = self.lock();

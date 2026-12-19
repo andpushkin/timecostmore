@@ -1,7 +1,7 @@
 //! dedupe → resolve policy → (classify, or wait for the chat's summary) → persist → broadcast.
 //! Also summarizes group chats when their summary is due ([`Pipeline::run_digests`]).
 
-use crate::classifier::Classifier;
+use crate::classifier::{Classifier, DigestChat};
 use crate::model::*;
 use crate::store::{Db, Store};
 use std::collections::HashMap;
@@ -34,17 +34,20 @@ impl LiveEvent {
     }
 }
 
-/// How long to wait after a failed summary before trying that chat again.
+/// How long to wait after a failed summary before trying that account's chats again.
 const DIGEST_RETRY_MS: i64 = 30 * 60_000;
-/// The most messages one summary reads (the newest; older ones are counted, not shown).
-const DIGEST_MAX_MESSAGES: u32 = 100;
+/// The most messages of one chat a summary reads (the newest; older ones are counted, not shown).
+const DIGEST_MAX_MESSAGES: u32 = 40;
+/// One summary request covers at most this many chats, and about this much message text.
+const DIGEST_BATCH_CHATS: usize = 12;
+const DIGEST_BATCH_CHARS: usize = 24_000;
 
 /// Shared by all accounts; each call names the account's [`Store`].
 pub struct Pipeline {
     classifier: Arc<dyn Classifier>,
     tx: broadcast::Sender<(i64, LiveEvent)>,
-    /// Per (account, network, chat): when its last summary failed.
-    digest_failed: Mutex<HashMap<(i64, String, String), i64>>,
+    /// Per account: when its last summary request failed.
+    digest_failed: Mutex<HashMap<i64, i64>>,
 }
 
 impl Pipeline {
@@ -72,8 +75,9 @@ impl Pipeline {
         Ok(m)
     }
 
-    /// Summarizes every chat whose summary is due at `now` (ms); returns how many were made.
-    /// A chat whose summary failed is tried again after [`DIGEST_RETRY_MS`].
+    /// Summarizes the group chats of every account that has a summary due at `now` (ms); returns how many were
+    /// made. All of an account's chats with messages waiting go together, in as few AI requests as fit (one, usually),
+    /// so the free tier's daily limit isn't spent per chat. An account whose request failed waits [`DIGEST_RETRY_MS`].
     pub async fn run_digests(&self, db: &Db, now: i64) -> usize {
         let due = match db.due_digests(now) {
             Ok(d) => d,
@@ -82,35 +86,56 @@ impl Pipeline {
                 return 0;
             }
         };
+        let accounts: std::collections::BTreeSet<i64> = due.iter().map(|d| d.0).collect();
         let mut made = 0;
-        for (account, network, chat) in due {
-            let key = (account, network.clone(), chat.clone());
-            if self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|t| now - t < DIGEST_RETRY_MS) {
+        for account in accounts {
+            if self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).get(&account).is_some_and(|t| now - t < DIGEST_RETRY_MS) {
                 continue;
             }
-            match self.digest_one(&db.account(account), &network, &chat).await {
-                Ok(Some(d)) => {
-                    made += 1;
-                    self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-                    let _ = self.tx.send((account, LiveEvent::Digest(d)));
+            match self.digest_account(&db.account(account), &mut made).await {
+                Ok(()) => {
+                    self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).remove(&account);
                 }
-                Ok(None) => {}
                 Err(e) => {
-                    tracing::warn!(account, network = %network, error = %e, "summary failed; will retry");
-                    self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).insert(key, now);
+                    tracing::warn!(account, error = %e, "summary failed; will retry");
+                    self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).insert(account, now);
                 }
             }
         }
         made
     }
 
-    async fn digest_one(&self, store: &Store, network: &str, chat: &str) -> anyhow::Result<Option<Digest>> {
-        let (msgs, omitted, last_id) = store.digest_pending(network, chat, DIGEST_MAX_MESSAGES)?;
-        let Some(newest) = msgs.last() else { return Ok(None) };
-        let label = newest.chat_name.clone().unwrap_or_else(|| chat.to_owned());
-        let instructions = self.instructions(store, network, chat, None, &store.settings()?)?;
-        let summary = self.classifier.summarize(&label, &msgs, omitted, &instructions).await?;
-        Ok(Some(store.record_digest(network, chat, last_id, &summary)?))
+    async fn digest_account(&self, store: &Store, made: &mut usize) -> anyhow::Result<()> {
+        let mut pending = Vec::new();
+        for (network, chat) in store.digest_chats()? {
+            let (msgs, omitted, last_id) = store.digest_pending(&network, &chat, DIGEST_MAX_MESSAGES)?;
+            let Some(newest) = msgs.last() else { continue };
+            let label = newest.chat_name.clone().unwrap_or_else(|| chat.clone());
+            let note = store.prompt(Scope::Chat, &network, &chat)?.unwrap_or_default();
+            pending.push((network, chat, last_id, DigestChat { label, msgs, omitted, note }));
+        }
+        let instructions = store.settings()?.ai_instructions;
+        let mut rest = pending.as_slice();
+        while !rest.is_empty() {
+            // As many chats as fit one request (at least one).
+            let (mut n, mut size) = (0, 0);
+            while n < rest.len() && n < DIGEST_BATCH_CHATS && (n == 0 || size + rest[n].3.size() <= DIGEST_BATCH_CHARS) {
+                size += rest[n].3.size();
+                n += 1;
+            }
+            let (batch, tail) = rest.split_at(n);
+            rest = tail;
+            let chats: Vec<DigestChat> = batch.iter().map(|b| b.3.clone()).collect();
+            let summaries = self.classifier.summarize(&chats, instructions.trim()).await?;
+            for ((network, chat, last_id, _), summary) in batch.iter().zip(summaries) {
+                if let Some(summary) = summary {
+                    let d = store.record_digest(network, chat, *last_id, &summary)?;
+                    let _ = self.tx.send((store.account_id(), LiveEvent::Digest(d)));
+                    *made += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The account's prompt, then this chat's, then this sender's (most specific last).
@@ -296,6 +321,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_accounts_pending_chats_are_summarized_together_in_one_request() {
+        let db = crate::store::Db::open_memory().unwrap();
+        let (store, other) = (db.account(1), db.account(2));
+        let ai = Arc::new(Fixed::new(hide()));
+        let p = Pipeline::new(ai.clone());
+        p.process(&store, group("e1", "anna", "party?")).await.unwrap();
+        let later = now_ms() + 5 * 3_600_000;
+        let work = |ext: &str| IncomingMessage { chat_name: Some("Work".into()), ..msg("whatsapp", ext, "work", "boss", "deploy?") };
+        p.process(&store, work("w1")).await.unwrap();
+        p.process(&other, group("o1", "zed", "hi all")).await.unwrap();
+        store.set_prompt(Scope::Chat, "whatsapp", "work", "deploys matter").unwrap();
+
+        assert_eq!(p.run_digests(&db, later).await, 3);
+        assert_eq!(ai.summaries(), 2, "one request per account, not per chat");
+        assert!(store.latest_digest("whatsapp", "fam").unwrap().is_some() && store.latest_digest("whatsapp", "work").unwrap().is_some());
+        assert!(other.latest_digest("whatsapp", "fam").unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn a_failed_summary_is_retried_later_not_at_once() {
         let db = crate::store::Db::open_memory().unwrap();
         let store = db.account(1);
@@ -400,8 +444,8 @@ mod tests {
                 Ok(Decision { show: true, reason: "ok".into(), ..Default::default() })
             })
         }
-        fn summarize<'a>(&'a self, _: &'a str, _: &'a [IncomingMessage], _: usize, _: &'a str) -> futures::future::BoxFuture<'a, Result<Summary, ClassifyError>> {
-            Box::pin(async { Ok(Summary::default()) })
+        fn summarize<'a>(&'a self, _: &'a [DigestChat], _: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<Option<Summary>>, ClassifyError>> {
+            Box::pin(async { Ok(vec![]) })
         }
     }
 

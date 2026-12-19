@@ -297,8 +297,9 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 
 ## AI provider and cost
 
-Only messages from `ai`-policy senders go to the AI, and group chats only once per summary (at most every hour per
-chat), which keeps the free tier's daily limit for direct messages. `[ai] provider = "auto"` (the default) uses Claude when
+Only messages from `ai`-policy senders go to the AI. Group chats are summarized together: when one is due, all of
+the account's group chats with new messages go in one request (more only for very busy accounts), so at the default
+4 hours that is about 6 requests a day, which leaves most of the free tier's daily limit for direct messages. `[ai] provider = "auto"` (the default) uses Claude when
 `ANTHROPIC_API_KEY` is set, otherwise OpenRouter when `OPENROUTER_API_KEY` is set, otherwise no AI (those messages
 are shown, marked "AI filter unavailable"). `provider = "anthropic"` or `"openrouter"` picks one.
 
