@@ -20,9 +20,12 @@ NEW=$(git rev-parse origin/main)
 
 echo "deploying $NEW"
 git checkout -q --force --detach "$NEW"
-if ! { docker build -q -f backend/Dockerfile -t "timecostmore-sieve:$NEW" . &&
-       docker build -q -f backend/Dockerfile --target web-site --build-arg SIEVE_SERVER=$BACKEND_URL \
-         -t "timecostmore-web:$NEW" . ; }; then
+# One build at a time, and cargo with one job: the server has 1 GB of RAM, and the Rust and Flutter builds running
+# side by side thrashed swap for hours. The web site goes first; the sieve image then reuses its Flutter stage (same
+# SIEVE_SERVER), so only Rust is left to compile.
+build() { docker build --progress=plain -f backend/Dockerfile --build-arg SIEVE_SERVER=$BACKEND_URL "$@" . ; }
+if ! { build --target web-site -t "timecostmore-web:$NEW" &&
+       build --build-arg CARGO_BUILD_JOBS=1 -t "timecostmore-sieve:$NEW" ; }; then
   echo "$NEW" > "$APP/.failed"
   echo "build of $NEW failed; still serving $(cat "$APP/.deployed" 2>/dev/null || echo nothing)"
   exit 1
