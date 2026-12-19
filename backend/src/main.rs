@@ -1,6 +1,7 @@
 use sieve::api::{AppState, router, with_cors, with_web};
 use sieve::classifier::claude::ClaudeClassifier;
-use sieve::classifier::{Classifier, ClassifyError, Fixed};
+use sieve::classifier::openrouter::OpenRouterClassifier;
+use sieve::classifier::{Choice, Classifier, ClassifyError, Fixed, choose};
 use sieve::config::Config;
 use sieve::model::now_ms;
 use sieve::pipeline::Pipeline;
@@ -144,16 +145,23 @@ async fn serve(db_path: &str, import: Option<&str>) -> anyhow::Result<()> {
     let cfg = settings(&db, import)?;
     let secrets = cfg.secrets(|k| std::env::var(k).ok())?;
 
-    let classifier: Arc<dyn Classifier> = match secrets.anthropic_api_key {
-        Some(key) => {
-            tracing::info!(model = %cfg.ai.model, "AI filter enabled");
-            Arc::new(ClaudeClassifier::new(key, cfg.ai.model.clone(), cfg.ai.base_url.clone()))
-        }
-        None => {
-            tracing::warn!("ANTHROPIC_API_KEY not set: `ai` senders will be shown, flagged ai_status=unavailable");
-            Arc::new(Fixed::new(Err(ClassifyError::Disabled("ANTHROPIC_API_KEY not set".into()))))
-        }
-    };
+    let classifier: Arc<dyn Classifier> =
+        match choose(&cfg.ai, secrets.anthropic_api_key.clone(), secrets.openrouter_api_key.clone()) {
+            Choice::Claude { model } => {
+                tracing::info!(%model, "AI filter enabled: Claude");
+                let key = secrets.anthropic_api_key.clone().unwrap_or_default();
+                Arc::new(ClaudeClassifier::new(key, model, cfg.ai.base_url.clone()))
+            }
+            Choice::OpenRouter { model } => {
+                tracing::info!(%model, "AI filter enabled: OpenRouter");
+                let key = secrets.openrouter_api_key.clone().unwrap_or_default();
+                Arc::new(OpenRouterClassifier::new(key, model, cfg.ai.openrouter_base_url.clone()))
+            }
+            Choice::Disabled(why) => {
+                tracing::warn!("{why}: `ai` senders will be shown, flagged ai_status=unavailable");
+                Arc::new(Fixed::new(Err(ClassifyError::Disabled(why))))
+            }
+        };
     let pipeline = Arc::new(Pipeline::new(classifier));
 
     let google = match (&cfg.auth.google, secrets.google_client_secret, &cfg.public_url) {

@@ -64,15 +64,40 @@ pub struct GoogleToml {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AiConfig {
+    /// `auto` (default): Claude if ANTHROPIC_API_KEY is set, else OpenRouter if OPENROUTER_API_KEY is set.
+    #[serde(default)]
+    pub provider: AiProvider,
+    /// Claude model.
     #[serde(default = "default_model")]
     pub model: String,
+    /// Claude API.
     #[serde(default = "default_base_url")]
     pub base_url: String,
+    /// OpenRouter model; the default, `openrouter/free`, routes to whichever models are free.
+    #[serde(default = "default_openrouter_model")]
+    pub openrouter_model: String,
+    #[serde(default = "default_openrouter_base_url")]
+    pub openrouter_base_url: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProvider {
+    #[default]
+    Auto,
+    Anthropic,
+    OpenRouter,
 }
 
 impl Default for AiConfig {
     fn default() -> Self {
-        Self { model: default_model(), base_url: default_base_url() }
+        Self {
+            provider: AiProvider::Auto,
+            model: default_model(),
+            base_url: default_base_url(),
+            openrouter_model: default_openrouter_model(),
+            openrouter_base_url: default_openrouter_base_url(),
+        }
     }
 }
 
@@ -111,6 +136,12 @@ fn default_model() -> String {
 fn default_base_url() -> String {
     "https://api.anthropic.com".into()
 }
+fn default_openrouter_model() -> String {
+    crate::classifier::openrouter::DEFAULT_MODEL.into()
+}
+fn default_openrouter_base_url() -> String {
+    crate::classifier::openrouter::DEFAULT_BASE_URL.into()
+}
 fn default_google_auth_url() -> String {
     "https://accounts.google.com/o/oauth2/v2/auth".into()
 }
@@ -121,6 +152,7 @@ fn default_google_token_url() -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Secrets {
     pub anthropic_api_key: Option<String>,
+    pub openrouter_api_key: Option<String>,
     pub google_client_secret: Option<String>,
     pub matrix_registration_token: Option<String>,
     pub bridge_secret: Option<String>,
@@ -165,6 +197,7 @@ impl Config {
             http_url("web_url", u)?;
         }
         http_url("ai.base_url", &c.ai.base_url)?;
+        http_url("ai.openrouter_base_url", &c.ai.openrouter_base_url)?;
         if let Some(g) = &c.auth.google {
             http_url("auth.google.auth_url", &g.auth_url)?;
             http_url("auth.google.token_url", &g.token_url)?;
@@ -274,7 +307,10 @@ impl Config {
             }
             None => None,
         };
-        Ok(Secrets { anthropic_api_key: get("ANTHROPIC_API_KEY"), google_client_secret, matrix_registration_token, bridge_secret, secret_key })
+        Ok(Secrets {
+            anthropic_api_key: get("ANTHROPIC_API_KEY"),
+            openrouter_api_key: get("OPENROUTER_API_KEY"),
+            google_client_secret, matrix_registration_token, bridge_secret, secret_key })
     }
 
     /// Ghost-user prefixes → network: defaults merged with `[matrix.prefixes]`, longest prefix first.
@@ -329,7 +365,7 @@ mod tests {
         assert!(c.auth.registration, "sign-up is open by default");
         assert_eq!(c.web_root, None, "web app is off unless configured");
         let s = c.secrets(env(&[])).unwrap();
-        assert_eq!(s, Secrets { anthropic_api_key: None, google_client_secret: None, matrix_registration_token: None, bridge_secret: None, secret_key: None });
+        assert_eq!(s, Secrets { anthropic_api_key: None, openrouter_api_key: None, google_client_secret: None, matrix_registration_token: None, bridge_secret: None, secret_key: None });
     }
 
     #[test]

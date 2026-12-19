@@ -211,7 +211,9 @@ its Docker network.
 - **One-time install** (done on ssh.andpushkin.com): copy `deploy/andpushkin/install.sh` there and run it (clones
   the repository into `~/timecostmore/src`, installs the service and timer).
 - **Secrets** are generated on the server on first deploy and stay in `~/timecostmore/.env` (mode 600). The AI filter
-  needs `ANTHROPIC_API_KEY`: add it to that file and run `docker compose up -d sieve` in `~/timecostmore`.
+  needs `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`: for OpenRouter's free tier run `sh openrouter.sh` in
+  `~/timecostmore` (asks for the key, restarts sieve); for Claude, add the key to `.env` and run
+  `docker compose up -d sieve`.
 - **Settings**: `docker compose exec sieve sieve config show|set …` in `~/timecostmore`.
 - **Telegram** runs once the bridge has an API ID and hash: at https://my.telegram.org → API development tools, create
   an app (platform "Other") and, in `~/timecostmore` on the server, run `sh telegram.sh` and enter its api_id and
@@ -271,11 +273,19 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `POST /v1/ingest` | `{"network","external_id","chat_id","chat_name?","sender_id","sender_name?","text","sent_at"}` |
 | `GET /healthz` | no auth |
 
-## AI cost
+## AI provider and cost
 
-The default model is `claude-opus-5-5` at low effort, with server-side refusal fallback. For high-volume inboxes,
-set `[ai] model = "claude-haiku-5-5"` (about 40× cheaper). Only messages from `ai`-policy senders are sent to the API.
-Sieve reads the key from `ANTHROPIC_API_KEY` (create one in the Claude Console).
+Only messages from `ai`-policy senders go to the AI. `[ai] provider = "auto"` (the default) uses Claude when
+`ANTHROPIC_API_KEY` is set, otherwise OpenRouter when `OPENROUTER_API_KEY` is set, otherwise no AI (those messages
+are shown, marked "AI filter unavailable"). `provider = "anthropic"` or `"openrouter"` picks one.
+
+- **Claude**: the default model is `claude-opus-5-5` at low effort, with server-side refusal fallback. For
+  high-volume inboxes, set `[ai] model = "claude-haiku-5-5"` (about 40× cheaper). Key: Claude Console.
+- **OpenRouter free tier**: `[ai] openrouter_model = "openrouter/free"` (the default) routes each request to one of
+  the models that are free at the moment and support the answer's JSON schema; a specific `…:free` model ID works
+  too. Free use is rate-limited, about 20 requests a minute and 50 a day (1000 a day once the account has bought $10
+  of credits); past the limit, messages are shown unfiltered. Free models' providers may log or train on the
+  messages they receive. Key: https://openrouter.ai/keys.
 
 ## Roadmap
 
