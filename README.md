@@ -54,7 +54,11 @@ To run any Flutter command without installing Flutter: `mobile/flutterw flutter 
 ### CI (GitHub Actions)
 
 `.github/workflows/ci.yml` runs on every push to `main`, on version tags and on pull requests (and by hand). It
-tests and builds; it doesn't deploy: the server builds and deploys `main` itself (see "Deploy to andpushkin.com").
+tests and builds, and publishes the images the server deploys (see "Deploy to andpushkin.com").
+
+Builds are cached between runs: Docker layers in GitHub's cache, Rust compilation in **sccache** (a compiler cache like
+ccache, for rustc and the C in bundled SQLite) and Gradle's downloads, carried in and out of the Docker builds with
+`reproducible-containers/buildkit-cache-dance`. Locally the same Dockerfiles cache in BuildKit's cache mounts.
 
 | Job | What |
 |---|---|
