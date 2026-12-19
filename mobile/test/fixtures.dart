@@ -53,6 +53,9 @@ class FakeBackend {
   final pushTokens = <String>[];
   final digests = <String, Map<String, dynamic>>{};
 
+  /// Summaries before each chat's latest, newest first (GET /v1/digests).
+  final olderDigests = <Map<String, dynamic>>[];
+
   /// A server from before contact prompts: /v1/prompts is 404.
   bool noPrompts = false;
   Map<String, dynamic> settings = {'default_policy': 'ai', 'ai_instructions': ''};
@@ -192,8 +195,13 @@ class FakeBackend {
             final q = req.url.queryParameters;
             final before = int.tryParse(q['before'] ?? '');
             final limit = int.tryParse(q['limit'] ?? '') ?? 50;
-            final all = q['view'] == 'hidden' ? hidden : inbox;
+            final all = switch (q['view']) {
+              'hidden' => hidden,
+              'all' => [...inbox, ...hidden]..sort((a, b) => (b['id'] as int).compareTo(a['id'] as int)),
+              _ => inbox,
+            };
             final chat = q['chat_id'];
+            if (q['view'] == 'all' && chat == null) return _json(400, {'error': 'view=all lists one chat'});
             return _json(
                 200,
                 all
@@ -202,9 +210,15 @@ class FakeBackend {
                     .take(limit)
                     .toList());
           case 'GET /v1/conversations':
-            final hiddenView = req.url.queryParameters['view'] == 'hidden';
-            return _json(200,
-                conversationsOf(hiddenView ? hidden : inbox, hiddenView ? null : reads, settings: chatSettings, digests: digests));
+            final view = req.url.queryParameters['view'];
+            return _json(
+                200,
+                conversationsOf(switch (view) { 'hidden' => hidden, 'all' => [...inbox, ...hidden], _ => inbox }, view == 'hidden' ? null : reads,
+                    settings: chatSettings, digests: digests));
+          case 'GET /v1/digests':
+            final q = req.url.queryParameters;
+            final d = digests['${q['network']}|${q['chat_id']}'];
+            return _json(200, [?d, ...olderDigests.where((x) => x['network'] == q['network'] && x['chat_id'] == q['chat_id'])]);
           case 'GET /v1/push/config':
             return pushConfig == null ? _json(404, {'error': 'Push notifications are not set up on this server'}) : _json(200, pushConfig!);
           case 'POST /v1/push-tokens':

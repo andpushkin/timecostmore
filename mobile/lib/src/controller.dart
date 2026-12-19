@@ -15,13 +15,15 @@ List<StoredMessage> mergeNewest(List<StoredMessage> list, StoredMessage m) {
   return [...list, m]..sort((a, b) => b.id.compareTo(a.id));
 }
 
-/// The chat open on screen: its messages in one folder, newest first.
+/// The chat open on screen: all its messages (hidden ones too), newest first, and its summaries.
 class ChatThread {
-  ChatThread(this.conversation, this.view);
+  ChatThread(this.conversation);
 
   Conversation conversation;
-  final Folder view;
   List<StoredMessage> messages = const [];
+
+  /// The chat's AI summaries, newest first.
+  List<Digest> digests = const [];
   bool loading = true;
   bool hasOlder = false;
   bool loadingOlder = false;
@@ -29,12 +31,12 @@ class ChatThread {
   /// Why the last reply could not be sent.
   String? replyError;
 
-  bool get canReply => view == Folder.inbox && conversation.canReply;
+  bool get canReply => conversation.canReply;
 
   bool holds(StoredMessage m) => m.network == conversation.network && m.chatId == conversation.chatId;
 }
 
-/// App state: chats in the inbox and hidden folder, the open chat, contacts with their policies, and settings.
+/// App state: the chats, the open chat, contacts with their policies, and settings.
 class InboxController extends ChangeNotifier {
   InboxController(this.api, {Notifier? notifier, PushService? push})
       : notifier = notifier ?? defaultNotifier(),
@@ -82,11 +84,11 @@ class InboxController extends ChangeNotifier {
   /// The super account is looking at this account: everything can be seen, nothing changed.
   bool get readOnly => account?.readOnly ?? false;
 
-  List<Conversation> inboxChats = const [];
-  List<Conversation> hiddenChats = const [];
+  /// Every chat, those with something to read first, then the most recently active.
+  List<Conversation> conversations = const [];
 
-  /// How many messages wait in the hidden folder.
-  int get hiddenCount => hiddenChats.fold(0, (n, c) => n + c.count);
+  /// How many chats have unread messages.
+  int get unreadChats => conversations.where((c) => c.unread > 0).length;
 
   /// The chat open on screen, if any.
   ChatThread? thread;
@@ -133,21 +135,19 @@ class InboxController extends ChangeNotifier {
     _notify();
     await _guard(() async {
       final r = await Future.wait<Object>([
-        api.conversations(),
-        api.conversations(view: Folder.hidden),
+        api.conversations(view: Folder.all),
         api.senders(),
         api.rules(),
         api.settings(),
         api.chats(),
         api.me(),
       ]);
-      inboxChats = r[0] as List<Conversation>;
-      hiddenChats = r[1] as List<Conversation>;
-      senders = r[2] as List<Sender>;
-      rules = r[3] as List<Rule>;
-      settings = r[4] as Settings;
-      chats = r[5] as List<Chat>;
-      account = r[6] as Account;
+      conversations = r[0] as List<Conversation>;
+      senders = r[1] as List<Sender>;
+      rules = r[2] as List<Rule>;
+      settings = r[3] as Settings;
+      chats = r[4] as List<Chat>;
+      account = r[5] as Account;
     });
     if (!unauthorized) await _loadPrompts();
     if (!unauthorized) await loadNetworks();
@@ -248,14 +248,21 @@ class InboxController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  /// Opens [c] from [view]: loads its latest messages and, in the inbox, marks them read.
-  Future<void> openChat(Conversation c, Folder view) async {
-    final t = ChatThread(c, view);
+  /// Opens [c]: loads its latest messages (all of them, hidden ones too) and summaries, and marks it read.
+  Future<void> openChat(Conversation c) async {
+    final t = ChatThread(c);
     thread = t;
     _notify();
-    final page = await _guard(() => api.chatMessages(c.network, c.chatId, view: view, limit: pageSize));
+    final page = await _guard(() => api.chatMessages(c.network, c.chatId, view: Folder.all, limit: pageSize));
+    List<Digest> digests = const [];
+    try {
+      digests = await api.digests(c.network, c.chatId);
+    } catch (_) {
+      // Summaries are extra: the messages show without them.
+    }
     if (!identical(thread, t)) return; // closed or replaced meanwhile
     t.loading = false;
+    t.digests = digests;
     if (page != null) {
       t.messages = page;
       t.hasOlder = page.length >= pageSize;
@@ -277,7 +284,7 @@ class InboxController extends ChangeNotifier {
     _notify();
     final c = t.conversation;
     final older =
-        await _guard(() => api.chatMessages(c.network, c.chatId, view: t.view, before: t.messages.last.id, limit: pageSize));
+        await _guard(() => api.chatMessages(c.network, c.chatId, view: Folder.all, before: t.messages.last.id, limit: pageSize));
     t.loadingOlder = false;
     if (older != null) {
       t.hasOlder = older.length >= pageSize;
@@ -288,12 +295,12 @@ class InboxController extends ChangeNotifier {
     _notify();
   }
 
-  /// In the inbox, the open chat counts as read up to its newest message (not from a read-only view).
+  /// The open chat counts as read up to its newest message (not from a read-only view).
   Future<void> _markRead(ChatThread t) async {
-    if (t.view != Folder.inbox || readOnly || t.messages.isEmpty) return;
+    if (readOnly || t.messages.isEmpty) return;
     final c = t.conversation;
     final newest = t.messages.first.id;
-    inboxChats = [for (final x in inboxChats) _same(x, c) ? x.copyWith(unread: 0) : x];
+    conversations = [for (final x in conversations) _same(x, c) ? x.copyWith(unread: 0) : x];
     try {
       await api.markRead(c.network, c.chatId, newest);
     } catch (_) {
@@ -303,34 +310,39 @@ class InboxController extends ChangeNotifier {
 
   static bool _same(Conversation a, Conversation b) => a.network == b.network && a.chatId == b.chatId;
 
-  /// Puts [m] at the top of its folder's chat list (a new chat if needed).
+  /// Counts [m] in its chat (a new chat if needed). A message to read moves its chat to the top and becomes
+  /// its preview; a hidden one only adds to the counts.
   void _upsertChat(StoredMessage m, {required bool unread}) {
-    final list = m.isHidden ? hiddenChats : inboxChats;
     Conversation? found;
-    for (final c in list) {
+    for (final c in conversations) {
       if (c.network == m.network && c.chatId == m.chatId) found = c;
     }
-    if (found != null && found.last.id >= m.id) return; // already counted
-    final updated = found == null
-        ? Conversation(network: m.network, chatId: m.chatId, chatName: m.chatName, last: m, count: 1, unread: unread ? 1 : 0)
-        : found.copyWith(last: m, count: found.count + 1, unread: found.unread + (unread ? 1 : 0));
-    final rest = list.where((c) => !(c.network == m.network && c.chatId == m.chatId));
-    if (m.isHidden) {
-      hiddenChats = [updated, ...rest];
+    // Already counted (a hidden message in a chat previewing a visible one can't be told; it is rare).
+    if (found != null && found.last.id >= m.id && (!m.isHidden || found.last.isHidden)) return;
+    final hidden = m.isHidden ? 1 : 0;
+    final rest = conversations.where((c) => !(c.network == m.network && c.chatId == m.chatId)).toList();
+    if (found == null) {
+      final chat = Conversation(
+          network: m.network, chatId: m.chatId, chatName: m.chatName, last: m, count: 1, hidden: hidden, unread: unread ? 1 : 0);
+      conversations = m.isHidden ? [...rest, chat] : [chat, ...rest];
+    } else if (m.isHidden && !found.last.isHidden) {
+      final chat = found.copyWith(count: found.count + 1, hidden: found.hidden + 1);
+      conversations = [for (final c in conversations) identical(c, found) ? chat : c];
     } else {
-      inboxChats = [updated, ...rest];
+      final chat = found.copyWith(last: m, count: found.count + 1, hidden: found.hidden + hidden, unread: found.unread + (unread ? 1 : 0));
+      conversations = [chat, ...rest];
     }
   }
 
   /// A message arrived (live) or was sent: update its chat, and the open chat if it is that one.
   Future<void> _arrived(StoredMessage m) async {
     final t = thread;
-    final inOpen = t != null && t.holds(m) && (t.view == Folder.hidden) == m.isHidden;
+    final inOpen = t != null && t.holds(m);
     _upsertChat(m, unread: !m.isOutgoing && !m.isHidden && !inOpen);
     if (inOpen) {
       t.messages = mergeNewest(t.messages, m);
-      t.conversation = (m.isHidden ? hiddenChats : inboxChats).first;
-      if (!m.isOutgoing) await _markRead(t);
+      t.conversation = _chatOf(m.network, m.chatId) ?? t.conversation;
+      if (!m.isOutgoing && !m.isHidden) await _markRead(t);
     }
   }
 
@@ -355,18 +367,18 @@ class InboxController extends ChangeNotifier {
     _notify();
   }
 
-  /// "Always show this sender": allow rule + move this message to the inbox.
+  /// "Always show this sender": allow rule, and this message is no longer hidden (it stays where it is).
   Future<void> alwaysShow(StoredMessage m) async {
     await _guard(() async {
       await api.putRule(Rule(
           scope: Scope.sender, network: m.network, key: m.senderId, policy: Policy.allow, label: m.senderLabel));
-      await api.showMessage(m.id);
+      final shown = await api.showMessage(m.id) ?? m.withVerdict('shown');
       final t = thread;
-      if (t != null) t.messages = t.messages.where((x) => x.id != m.id).toList();
-      final r = await Future.wait([api.conversations(), api.conversations(view: Folder.hidden), api.rules()]);
-      inboxChats = r[0] as List<Conversation>;
-      hiddenChats = r[1] as List<Conversation>;
-      rules = r[2] as List<Rule>;
+      if (t != null) t.messages = [for (final x in t.messages) x.id == m.id ? shown : x];
+      final r = await Future.wait([api.conversations(view: Folder.all), api.rules()]);
+      conversations = r[0] as List<Conversation>;
+      rules = r[1] as List<Rule>;
+      if (t != null) t.conversation = _chatOf(t.conversation.network, t.conversation.chatId) ?? t.conversation;
     });
     _notify();
   }
@@ -376,7 +388,8 @@ class InboxController extends ChangeNotifier {
   Future<String?> sendInChat(String text) async {
     final t = thread;
     if (t == null || !t.canReply || readOnly) return 'This chat cannot be answered from here';
-    final to = t.messages.isNotEmpty ? t.messages.first : t.conversation.last;
+    // Anchored to the newest message the user can see (a hidden one may be folded away).
+    final to = t.messages.firstWhere((m) => !m.isHidden, orElse: () => t.messages.isNotEmpty ? t.messages.first : t.conversation.last);
     StoredMessage? sent;
     var ok = false;
     await _guard(() async {
@@ -415,14 +428,13 @@ class InboxController extends ChangeNotifier {
   /// Applies [change] to the chat wherever it is listed, and to the open chat.
   void _replaceChat(String network, String chatId, Conversation Function(Conversation) change) {
     bool same(Conversation x) => x.network == network && x.chatId == chatId;
-    inboxChats = [for (final x in inboxChats) same(x) ? change(x) : x];
-    hiddenChats = [for (final x in hiddenChats) same(x) ? change(x) : x];
+    conversations = [for (final x in conversations) same(x) ? change(x) : x];
     final t = thread;
     if (t != null && same(t.conversation)) t.conversation = change(t.conversation);
   }
 
   Conversation? _chatOf(String network, String chatId) {
-    for (final c in [...inboxChats, ...hiddenChats]) {
+    for (final c in conversations) {
       if (c.network == network && c.chatId == chatId) return c;
     }
     return null;
@@ -436,6 +448,10 @@ class InboxController extends ChangeNotifier {
       await _arrived(m);
     } else if (d != null) {
       _replaceChat(d.network, d.chatId, (x) => x.copyWith(digest: d));
+      final t = thread;
+      if (t != null && t.conversation.network == d.network && t.conversation.chatId == d.chatId && !t.digests.any((x) => x.id == d.id)) {
+        t.digests = [d, ...t.digests];
+      }
     }
     if (!e.notify || readOnly || !notifier.enabled) return;
     final network = m?.network ?? d!.network;

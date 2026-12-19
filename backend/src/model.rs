@@ -42,6 +42,8 @@ pub struct Conversation {
     pub chat_name: Option<String>,
     pub last: StoredMessage,
     pub count: i64,
+    /// Of those, how many the AI or a rule hid.
+    pub hidden: i64,
     /// Received messages newer than the last one read (always 0 for the hidden folder).
     pub unread: i64,
     /// A group or channel (more than one other person writes), not a direct chat.
@@ -116,9 +118,19 @@ pub struct Digest {
     pub chat_id: String,
     pub summary: String,
     pub urgency: Urgency,
-    /// The newest message it covers.
+    /// The oldest and newest message it covers, and how many it covers.
+    pub from_id: i64,
     pub to_id: i64,
+    pub count: i64,
     pub created_at: i64,
+}
+
+/// Which messages a list shows: the inbox (shown, plus what the owner sent), the hidden ones, or all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Inbox,
+    Hidden,
+    All,
 }
 
 /// Final placement of a stored message.

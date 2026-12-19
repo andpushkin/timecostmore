@@ -130,13 +130,14 @@ The backend uses about 7 MB of RAM when idle.
 `mobile/` is a Flutter app, so one Dart codebase serves both Android and iOS. It opens on **sign in**: server
 address, email and password (or **Create an account**), **Continue with Google**, or **Try the demo**. Then its tabs:
 
-- **Inbox** (live) is a list of chats like a messenger's: avatar, name, latest message, time and unread count, the
-  most recent first. A chat opens as a conversation (bubbles by day, names in groups, your replies on the right)
-  holding only the messages that passed the filter, with a box to answer at the bottom: the reply goes out through
-  the connected WhatsApp/Telegram account as you (the account's Matrix user writes into the bridged room). Chats sent
-  in through `/v1/ingest` can't be answered. Opening a chat marks it read.
-- **Hidden** groups what the AI held back by chat the same way; each message shows the AI's reason and an
-  "Always show this sender" button.
+- **Messages** (live) is one list of chats like a messenger's: avatar, name, latest message, time and unread count,
+  the most recent first (chats holding only hidden messages come last). A chat opens as a conversation (bubbles by
+  day, names in groups, your replies on the right) with **all** its messages and a box to answer at the bottom: the
+  reply goes out through the connected WhatsApp/Telegram account as you (the account's Matrix user writes into the
+  bridged room). Messages the AI hid fold into one row ("2 messages hidden by AI · reason · Show"); a tap shows them
+  in place, each with the AI's reason and "Always show this sender". In a summarized group each AI summary stands in
+  for the messages it covers; a tap shows them all. Chats sent in through `/v1/ingest` can't be answered. Opening a
+  chat marks it read.
 - **Contacts**: **People** and **Chats** (groups and channels), each set to Default/Allow/AI/Block. A person's rule
   wins over their chat's rule. Each person and chat can also have its own **AI prompt**: when the AI decides, it gets
   the account's instructions (Settings), then the chat's prompt, then the person's (most specific last).
@@ -293,9 +294,10 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `POST /v1/ingest-token` | new forwarder token (the old one stops working) |
 | `GET /v1/messages?view=inbox\|hidden&before=<id>&limit=50` | newest first; page with `before` = last id |
 | `POST /v1/messages/{id}/show` | move a hidden message to the inbox (overrides the AI) |
-| `GET /v1/conversations?view=inbox\|hidden` | chats, most recently active first: `{"network","chat_id","chat_name","last":<message>,"count","unread","group","digest_hours","notify","digest"}`; `digest` is the latest summary `{"summary","urgency":"low\|medium\|high","to_id","created_at"}` or null |
+| `GET /v1/conversations?view=inbox\|hidden\|all` | chats, most recently active first (`all`: chats with a visible message first; `last` is the latest visible message, else the latest hidden one): `{"network","chat_id","chat_name","last":<message>,"count","hidden","unread","group","digest_hours","notify","digest"}`; `digest` is the latest summary or null |
+| `GET /v1/digests?network=…&chat_id=…&before=<id>&limit=50` | a chat's summaries, newest first: `{"id","summary","urgency":"low\|medium\|high","from_id","to_id","count","created_at"}`, covering the `count` messages from `from_id` to `to_id` |
 | `PUT /v1/chat-settings` | `{"network","chat_id","digest_hours":0\|1\|2\|4,"notify":"all\|medium\|high\|never"}`; `digest_hours` 0 = the AI checks each message |
-| `GET /v1/messages?network=…&chat_id=…` | one chat's messages (with `view`, `before`, `limit`); the inbox includes your replies (`"verdict":"sent"`) |
+| `GET /v1/messages?network=…&chat_id=…` | one chat's messages (with `view`, `before`, `limit`); the inbox includes your replies (`"verdict":"sent"`), `view=all` every message, hidden ones too |
 | `POST /v1/conversations/read` | `{"network","chat_id","last_id"}`: read up to that message |
 | `POST /v1/messages/{id}/reply` | `{"text":"On my way"}`: answer in the message's chat, as you; 200 with the stored reply when sent, 400 for a message not from a connected account or empty/over 4000 characters, 503 while still connecting |
 | `GET /v1/push/config` | Firebase settings for the Android app `{"api_key","app_id","sender_id","project_id"}`; 404 when the server doesn't push |

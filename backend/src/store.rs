@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS chat_settings (
 CREATE TABLE IF NOT EXISTS digests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL, network TEXT NOT NULL, chat_id TEXT NOT NULL,
-    to_id INTEGER NOT NULL, summary TEXT NOT NULL, urgency TEXT NOT NULL, created_at INTEGER NOT NULL
+    from_id INTEGER NOT NULL DEFAULT 0, to_id INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0, summary TEXT NOT NULL, urgency TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS digests_chat ON digests (account_id, network, chat_id, id DESC);
 CREATE TABLE IF NOT EXISTS push_tokens (
@@ -144,11 +144,12 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
 /// The sender id of messages the owner sent from Sieve.
 pub const OWNER: &str = "owner";
 
-/// The verdicts a folder shows: the inbox is received-and-shown plus what the owner sent.
-fn verdicts_of(view: Verdict) -> [&'static str; 2] {
+/// The verdicts a view shows: the inbox is received-and-shown plus what the owner sent.
+fn verdicts_of(view: View) -> [&'static str; 3] {
     match view {
-        Verdict::Shown | Verdict::Sent => ["shown", "sent"],
-        Verdict::Hidden => ["hidden", "hidden"],
+        View::Inbox => ["shown", "sent", "sent"],
+        View::Hidden => ["hidden", "hidden", "hidden"],
+        View::All => ["shown", "sent", "hidden"],
     }
 }
 
@@ -253,6 +254,8 @@ impl Db {
         add_column(&conn, "sessions", "viewer_id", "INTEGER")?;
         add_column(&conn, "messages", "urgency", "TEXT")?;
         add_column(&conn, "chats", "kind", "TEXT")?;
+        add_column(&conn, "digests", "from_id", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&conn, "digests", "count", "INTEGER NOT NULL DEFAULT 0")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_digest ON messages (ai_status, verdict, account_id, network, chat_id, id)",
         )?;
@@ -436,15 +439,17 @@ impl Store {
         Ok(out)
     }
 
-    /// Chats with messages in `view`, the most recently active first. The inbox also counts what the owner sent.
-    pub fn conversations(&self, view: Verdict, limit: u32) -> anyhow::Result<Vec<Conversation>> {
+    /// Chats with messages in `view`, those with something visible first, then the most recently active.
+    /// A chat's preview is its latest visible message, else its latest hidden one.
+    pub fn conversations(&self, view: View, limit: u32) -> anyhow::Result<Vec<Conversation>> {
         let verdicts = verdicts_of(view);
         let conn = self.lock();
         let cols = MESSAGE_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ");
         let mut stmt = conn.prepare_cached(&format!(
             "WITH g AS (
-               SELECT network, chat_id, MAX(id) AS last_id, COUNT(*) AS n FROM messages
-               WHERE account_id = ?1 AND verdict IN (?2, ?3) GROUP BY network, chat_id
+               SELECT network, chat_id, MAX(CASE WHEN verdict <> 'hidden' THEN id END) AS seen_id, MAX(id) AS max_id,
+                 COUNT(*) AS n, SUM(verdict = 'hidden') AS hid
+               FROM messages WHERE account_id = ?1 AND verdict IN (?2, ?3, ?4) GROUP BY network, chat_id
              )
              SELECT {cols}, g.n, COALESCE(c.name, m.chat_name),
                CASE WHEN ?2 = 'shown' THEN (
@@ -452,20 +457,21 @@ impl Store {
                  WHERE u.account_id = ?1 AND u.network = g.network AND u.chat_id = g.chat_id AND u.verdict = 'shown'
                    AND u.id > COALESCE((SELECT last_read_id FROM chat_reads r
                      WHERE r.account_id = ?1 AND r.network = g.network AND r.chat_id = g.chat_id), 0)
-               ) ELSE 0 END
-             FROM g JOIN messages m ON m.id = g.last_id
+               ) ELSE 0 END,
+               g.hid
+             FROM g JOIN messages m ON m.id = COALESCE(g.seen_id, g.max_id)
              LEFT JOIN chats c ON c.account_id = ?1 AND c.network = g.network AND c.chat_id = g.chat_id
-             ORDER BY g.last_id DESC LIMIT ?4"
+             ORDER BY g.seen_id IS NULL, m.id DESC LIMIT ?5"
         ))?;
-        let rows = stmt.query_map((self.account, verdicts[0], verdicts[1], limit), |r| {
+        let rows = stmt.query_map((self.account, verdicts[0], verdicts[1], verdicts[2], limit), |r| {
             let last = row_to_message(r)?;
-            Ok((last, r.get(15)?, r.get(16)?, r.get(17)?))
+            Ok((last, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?))
         })?;
-        let rows: Vec<(StoredMessage, i64, Option<String>, i64)> = rows.collect::<Result<_, _>>()?;
+        let rows: Vec<(StoredMessage, i64, Option<String>, i64, i64)> = rows.collect::<Result<_, _>>()?;
         drop(stmt);
         drop(conn);
         rows.into_iter()
-            .map(|(last, count, chat_name, unread)| {
+            .map(|(last, count, chat_name, unread, hidden)| {
                 let settings = self.chat_settings(&last.msg.network, &last.msg.chat_id)?;
                 Ok(Conversation {
                     network: last.msg.network.clone(),
@@ -476,6 +482,7 @@ impl Store {
                     notify: settings.notify,
                     chat_name,
                     count,
+                    hidden,
                     unread,
                     last,
                 })
@@ -610,13 +617,21 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Stores a chat's summary covering its messages up to `to_id`.
+    /// Stores a chat's summary covering its messages waiting for one, up to `to_id`.
     pub fn record_digest(&self, network: &str, chat_id: &str, to_id: i64, s: &crate::classifier::Summary) -> anyhow::Result<Digest> {
         let conn = self.lock();
         let created_at = now_ms();
+        let (from_id, count): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(MIN(id), ?4), COUNT(*) FROM messages WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3
+             AND ai_status = 'digest' AND id <= ?4
+             AND id > (SELECT COALESCE(MAX(to_id), 0) FROM digests WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3)",
+            (self.account, network, chat_id, to_id),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         conn.execute(
-            "INSERT INTO digests (account_id, network, chat_id, to_id, summary, urgency, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (self.account, network, chat_id, to_id, &s.summary, s.urgency.as_str(), created_at),
+            "INSERT INTO digests (account_id, network, chat_id, from_id, to_id, count, summary, urgency, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (self.account, network, chat_id, from_id, to_id, count, &s.summary, s.urgency.as_str(), created_at),
         )?;
         Ok(Digest {
             id: conn.last_insert_rowid(),
@@ -624,37 +639,44 @@ impl Store {
             chat_id: chat_id.into(),
             summary: s.summary.clone(),
             urgency: s.urgency,
+            from_id,
             to_id,
+            count,
             created_at,
         })
     }
 
     pub fn latest_digest(&self, network: &str, chat_id: &str) -> anyhow::Result<Option<Digest>> {
-        Ok(self
-            .lock()
-            .query_row(
-                "SELECT id, network, chat_id, summary, urgency, to_id, created_at FROM digests
-                 WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3 ORDER BY id DESC LIMIT 1",
-                (self.account, network, chat_id),
-                |r| {
-                    Ok(Digest {
-                        id: r.get(0)?,
-                        network: r.get(1)?,
-                        chat_id: r.get(2)?,
-                        summary: r.get(3)?,
-                        urgency: parse(4, r.get(4)?)?,
-                        to_id: r.get(5)?,
-                        created_at: r.get(6)?,
-                    })
-                },
-            )
-            .optional()?)
+        Ok(self.digests(network, chat_id, None, 1)?.pop())
+    }
+
+    /// A chat's summaries, newest first, older than summary `before` if given.
+    pub fn digests(&self, network: &str, chat_id: &str, before: Option<i64>, limit: u32) -> anyhow::Result<Vec<Digest>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, network, chat_id, summary, urgency, from_id, to_id, count, created_at FROM digests
+             WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3 AND id < ?4 ORDER BY id DESC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map((self.account, network, chat_id, before.unwrap_or(i64::MAX), limit), |r| {
+            Ok(Digest {
+                id: r.get(0)?,
+                network: r.get(1)?,
+                chat_id: r.get(2)?,
+                summary: r.get(3)?,
+                urgency: parse(4, r.get(4)?)?,
+                from_id: r.get(5)?,
+                to_id: r.get(6)?,
+                count: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// One chat's messages in `view`, newest first; the inbox includes what the owner sent.
     pub fn chat_messages(
         &self,
-        view: Verdict,
+        view: View,
         network: &str,
         chat_id: &str,
         before: Option<i64>,
@@ -664,10 +686,10 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {MESSAGE_COLS} FROM messages WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3
-             AND verdict IN (?4, ?5) AND id < ?6 ORDER BY id DESC LIMIT ?7"
+             AND verdict IN (?4, ?5, ?6) AND id < ?7 ORDER BY id DESC LIMIT ?8"
         ))?;
         let rows = stmt.query_map(
-            (self.account, network, chat_id, verdicts[0], verdicts[1], before.unwrap_or(i64::MAX), limit),
+            (self.account, network, chat_id, verdicts[0], verdicts[1], verdicts[2], before.unwrap_or(i64::MAX), limit),
             row_to_message,
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1021,23 +1043,56 @@ mod tests {
         let mine = s.record_sent("whatsapp", "!a:hs", Some("Chat A"), "$me1", "my answer").unwrap();
         assert_eq!(mine.verdict, Verdict::Sent);
 
-        let inbox = s.conversations(Verdict::Shown, 50).unwrap();
+        let inbox = s.conversations(View::Inbox, 50).unwrap();
         let ids: Vec<_> = inbox.iter().map(|c| c.chat_id.as_str()).collect();
         assert_eq!(ids, ["!a:hs", "!b:hs"], "newest first; hidden-only chats are not in the inbox");
         assert_eq!((inbox[0].last.msg.text.as_str(), inbox[0].count, inbox[0].unread), ("my answer", 3, 2));
         assert_eq!((inbox[1].count, inbox[1].unread), (1, 1));
 
         s.mark_read("whatsapp", "!a:hs", a1).unwrap();
-        assert_eq!(s.conversations(Verdict::Shown, 50).unwrap()[0].unread, 1, "read up to the first message");
+        assert_eq!(s.conversations(View::Inbox, 50).unwrap()[0].unread, 1, "read up to the first message");
         s.mark_read("whatsapp", "!a:hs", mine.id).unwrap();
         s.mark_read("whatsapp", "!a:hs", a1).unwrap();
-        assert_eq!(s.conversations(Verdict::Shown, 50).unwrap()[0].unread, 0, "reading never goes backwards");
+        assert_eq!(s.conversations(View::Inbox, 50).unwrap()[0].unread, 0, "reading never goes backwards");
 
-        let hidden = s.conversations(Verdict::Hidden, 50).unwrap();
+        let hidden = s.conversations(View::Hidden, 50).unwrap();
         assert_eq!((hidden.len(), hidden[0].chat_id.as_str(), hidden[0].last.msg.text.as_str()), (1, "!c:hs", "promo"));
-        assert_eq!(s.conversations(Verdict::Shown, 1).unwrap().len(), 1, "limit");
+        assert_eq!(s.conversations(View::Inbox, 1).unwrap().len(), 1, "limit");
         let other = Db::open_memory().unwrap();
-        assert!(other.account(2).conversations(Verdict::Shown, 50).unwrap().is_empty());
+        assert!(other.account(2).conversations(View::Inbox, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_view_shows_every_message_and_counts_hidden() {
+        let s = Store::open_memory().unwrap();
+        put(&s, "1", "h", "promo", Verdict::Hidden);
+        let shown = put(&s, "2", "c", "hello", Verdict::Shown);
+        put(&s, "3", "c", "spam one", Verdict::Hidden);
+        put(&s, "4", "c", "spam two", Verdict::Hidden);
+        put(&s, "5", "h", "promo two", Verdict::Hidden);
+        let all = s.conversations(View::All, 50).unwrap();
+        let ids: Vec<_> = all.iter().map(|c| c.chat_id.as_str()).collect();
+        assert_eq!(ids, ["c", "h"], "chats with something to read come first");
+        assert_eq!((all[0].last.id, all[0].count, all[0].hidden, all[0].unread), (shown, 3, 2, 1), "the preview is the latest visible message");
+        assert_eq!((all[1].last.msg.text.as_str(), all[1].count, all[1].hidden), ("promo two", 2, 2));
+        assert_eq!(s.conversations(View::Inbox, 50).unwrap()[0].hidden, 0);
+        let texts: Vec<_> = s.chat_messages(View::All, "whatsapp", "c", None, 10).unwrap().into_iter().map(|m| m.msg.text).collect();
+        assert_eq!(texts, ["spam two", "spam one", "hello"]);
+    }
+
+    #[test]
+    fn a_summary_knows_the_messages_it_covers() {
+        let s = Store::open_memory().unwrap();
+        let a = put_digest_pending(&s, &group_msg("1", "grp", "anna", "party?"));
+        let b = put_digest_pending(&s, &group_msg("2", "grp", "ben", "yes!"));
+        let first = s.record_digest("whatsapp", "grp", b, &Summary { summary: "A party".into(), urgency: Urgency::Low }).unwrap();
+        assert_eq!((first.from_id, first.to_id, first.count), (a, b, 2));
+        let c = put_digest_pending(&s, &group_msg("3", "grp", "anna", "at 8"));
+        let second = s.record_digest("whatsapp", "grp", c, &Summary { summary: "At 8".into(), urgency: Urgency::Low }).unwrap();
+        assert_eq!((second.from_id, second.count), (c, 1));
+        assert_eq!(s.digests("whatsapp", "grp", None, 10).unwrap(), [second.clone(), first.clone()], "newest first");
+        assert_eq!(s.digests("whatsapp", "grp", Some(second.id), 10).unwrap(), [first]);
+        assert!(s.digests("whatsapp", "other", None, 10).unwrap().is_empty());
     }
 
     #[test]
@@ -1051,10 +1106,10 @@ mod tests {
         let texts = |v, before, limit| -> Vec<String> {
             s.chat_messages(v, "whatsapp", "!a:hs", before, limit).unwrap().into_iter().map(|m| m.msg.text).collect()
         };
-        assert_eq!(texts(Verdict::Shown, None, 10), ["two", "mine", "one"], "newest first, with what I sent");
-        assert_eq!(texts(Verdict::Hidden, None, 10), ["hidden one"]);
-        let page = s.chat_messages(Verdict::Shown, "whatsapp", "!a:hs", None, 2).unwrap();
-        assert_eq!(texts(Verdict::Shown, Some(page[1].id), 10), ["one"]);
+        assert_eq!(texts(View::Inbox, None, 10), ["two", "mine", "one"], "newest first, with what I sent");
+        assert_eq!(texts(View::Hidden, None, 10), ["hidden one"]);
+        let page = s.chat_messages(View::Inbox, "whatsapp", "!a:hs", None, 2).unwrap();
+        assert_eq!(texts(View::Inbox, Some(page[1].id), 10), ["one"]);
     }
 
     #[test]
@@ -1103,7 +1158,7 @@ mod tests {
             verdict: Verdict::Shown, policy: Policy::Ai, ai_status: AiStatus::Ok, ai_reason: None, urgency: Some(Urgency::High),
         }).unwrap();
         assert!(s.is_group("whatsapp", "two").unwrap(), "two people wrote");
-        assert_eq!(s.chat_messages(Verdict::Shown, "whatsapp", "two", None, 1).unwrap()[0].urgency, Some(Urgency::High));
+        assert_eq!(s.chat_messages(View::Inbox, "whatsapp", "two", None, 1).unwrap()[0].urgency, Some(Urgency::High));
     }
 
     #[test]
@@ -1113,7 +1168,7 @@ mod tests {
         let first = put_digest_pending(&s, &group_msg("1", "grp", "anna", "party?"));
         let second = put_digest_pending(&s, &group_msg("2", "grp", "ben", "yes!"));
         put(&s, "3", "dm", "not pending", Verdict::Shown);
-        let received = s.chat_messages(Verdict::Shown, "whatsapp", "grp", None, 10).unwrap().last().unwrap().received_at;
+        let received = s.chat_messages(View::Inbox, "whatsapp", "grp", None, 10).unwrap().last().unwrap().received_at;
         let hour = 3_600_000;
         assert!(db.due_digests(received + 3 * hour).unwrap().is_empty(), "4 h by default");
         assert_eq!(db.due_digests(received + 4 * hour).unwrap(), [(1, "whatsapp".to_owned(), "grp".to_owned())]);

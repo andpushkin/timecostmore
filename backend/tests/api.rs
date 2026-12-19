@@ -83,6 +83,28 @@ async fn conversations_group_messages_by_chat() {
 }
 
 #[tokio::test]
+async fn the_all_view_has_every_chat_and_message_with_hidden_ones_counted() {
+    use sieve::model::{AiStatus, Commit, IncomingMessage, Verdict};
+    let t = common::app(common::Opts::default());
+    let u = common::user(&t, "a@x.io", Policy::Allow).await;
+    call(&t.app, req("POST", "/v1/ingest", Some(&u.ingest), Some(incoming("1", "mom", "dinner?")))).await;
+    let store = t.db.account(u.id);
+    let promo: IncomingMessage = serde_json::from_value(incoming("2", "mom", "buy now")).unwrap();
+    let hide = Commit::Message { verdict: Verdict::Hidden, policy: Policy::Ai, ai_status: AiStatus::Ok, ai_reason: Some("ad".into()), urgency: None };
+    store.commit(&promo, hide).unwrap();
+
+    let (s, v) = call(&t.app, req("GET", "/v1/conversations?view=all", Some(&u.token), None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let chat = &v[0];
+    assert_eq!((chat["count"].as_i64(), chat["hidden"].as_i64(), chat["last"]["text"].as_str()), (Some(2), Some(1), Some("dinner?")));
+    let (_, msgs) = call(&t.app, req("GET", "/v1/messages?view=all&network=whatsapp&chat_id=chat1", Some(&u.token), None)).await;
+    let texts: Vec<_> = msgs.as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["buy now", "dinner?"]);
+    assert_eq!(msgs[0]["ai_reason"], "ad");
+    assert_eq!(call(&t.app, req("GET", "/v1/messages?view=all", Some(&u.token), None)).await.0, StatusCode::BAD_REQUEST, "only per chat");
+}
+
+#[tokio::test]
 async fn chats_carry_their_settings_and_summary_and_settings_can_change() {
     let t = common::app(common::Opts::default());
     let u = common::user(&t, "a@x.io", Policy::Allow).await;
@@ -113,6 +135,15 @@ async fn chats_carry_their_settings_and_summary_and_settings_can_change() {
     let grp = find(&v, "grp");
     assert_eq!(grp["digest"]["summary"], "Nothing important", "{grp}");
     assert_eq!(grp["digest"]["urgency"], "low");
+    assert_eq!((grp["digest"]["count"].as_i64(), grp["digest"]["from_id"].clone(), grp["digest"]["to_id"].clone()), (Some(1), grp["last"]["id"].clone(), grp["last"]["id"].clone()));
+
+    // A chat's summaries, newest first.
+    let (s, list) = call(&t.app, req("GET", "/v1/digests?network=whatsapp&chat_id=grp", Some(&u.token), None)).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list, json!([grp["digest"]]));
+    let before = format!("/v1/digests?network=whatsapp&chat_id=grp&before={}", grp["digest"]["id"]);
+    assert_eq!(call(&t.app, req("GET", &before, Some(&u.token), None)).await.1, json!([]));
+    assert_eq!(call(&t.app, req("GET", "/v1/digests?network=whatsapp", Some(&u.token), None)).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

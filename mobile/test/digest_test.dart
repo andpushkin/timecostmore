@@ -96,12 +96,12 @@ void main() {
     test('a summary pins to its chat and may notify', () async {
       fake.sseBody = sse('digest', digestJson(), notify: true);
       await c.runLiveOnce();
-      expect(c.inboxChats.first.digest!.summary, 'Mom asks about dinner');
+      expect(c.conversations.first.digest!.summary, 'Mom asks about dinner');
       expect(notifier.shown, [('Family: summary', 'Mom asks about dinner')]);
     });
 
     test('nothing notifies for the chat on screen, without permission, or in a read-only view', () async {
-      await c.openChat(c.inboxChats.first, Folder.inbox);
+      await c.openChat(c.conversations.first);
       fake.sseBody = sse('message', messageJson(9, text: 'seen already'), notify: true);
       await c.runLiveOnce();
       c.closeChat();
@@ -127,20 +127,62 @@ void main() {
     return c;
   }
 
-  testWidgets('a chat shows its latest summary on top, and in the chat list', (tester) async {
+  /// Family as a summarized group: messages 1 and 2 covered by summary 1.
+  FakeBackend summarized() {
     final fake = FakeBackend()
-      ..digests['whatsapp|!room:hs'] = digestJson()
+      ..hidden.clear()
+      ..digests['whatsapp|!room:hs'] = (digestJson()
+        ..['from_id'] = 1
+        ..['count'] = 2)
       ..chatSettings['whatsapp|!room:hs'] = {'digest_hours': 2, 'notify': 'high'};
-    final c = InboxController(SieveApi('https://h', 't', client: fake.client), notifier: FakeNotifier());
+    for (final m in fake.inbox) {
+      m['ai_status'] = 'digest';
+    }
+    return fake;
+  }
+
+  testWidgets('a summary stands in for the messages it covers, and in the chat list', (tester) async {
+    final c = InboxController(SieveApi('https://h', 't', client: summarized().client), notifier: FakeNotifier());
     await c.refresh();
     await tester.pumpWidget(MaterialApp(home: HomeScreen(controller: c, onSignOut: () {})));
     await tester.pumpAndSettle();
     expect(find.text('Mom asks about dinner'), findsOneWidget, reason: 'the summary is the preview when it covers the latest message');
     await tester.tap(find.text('Family'));
     await tester.pumpAndSettle();
-    expect(find.byType(DigestCard), findsOneWidget);
+    expect(find.byType(SummaryRow), findsOneWidget);
     expect(find.text('Urgent'), findsOneWidget);
     expect(find.textContaining('every 2 h'), findsWidgets);
+    expect(find.text('first'), findsNothing, reason: 'covered by the summary');
+    await tester.tap(find.text('Show all 2 messages'));
+    await tester.pumpAndSettle();
+    expect(find.text('first'), findsOneWidget);
+    expect(find.text('second'), findsOneWidget);
+    expect(tester.getTopLeft(find.text('Mom asks about dinner')).dy, lessThan(tester.getTopLeft(find.text('first')).dy));
+  });
+
+  testWidgets('messages waiting for the next summary show as they are', (tester) async {
+    final fake = summarized()..inbox.insert(0, messageJson(5, text: 'and dessert?')..['ai_status'] = 'digest');
+    final c = InboxController(SieveApi('https://h', 't', client: fake.client), notifier: FakeNotifier());
+    await c.refresh();
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(controller: c, onSignOut: () {})));
+    await tester.pumpAndSettle();
+    expect(find.text('Mom: and dessert?'), findsOneWidget, reason: 'the summary is older than the latest message');
+    await tester.tap(find.text('Family'));
+    await tester.pumpAndSettle();
+    expect(find.text('and dessert?'), findsOneWidget);
+    expect(find.text('first'), findsNothing);
+    expect(find.byType(SummaryRow), findsOneWidget);
+  });
+
+  test('a summary arriving live joins the open chat', () async {
+    final fake = summarized()..digests.clear();
+    final c = InboxController(SieveApi('https://h', 't', client: fake.client), notifier: FakeNotifier());
+    await c.refresh();
+    await c.openChat(c.conversations.first);
+    expect(c.thread!.digests, isEmpty);
+    fake.sseBody = sse('digest', digestJson()..['from_id'] = 1, notify: false);
+    await c.runLiveOnce();
+    expect(c.thread!.digests.single.summary, 'Mom asks about dinner');
   });
 
   testWidgets('the chat settings change how the AI treats the chat and when it notifies', (tester) async {
@@ -153,7 +195,7 @@ void main() {
     await tester.tap(find.byKey(ChatSettingsSheet.notifyKey(NotifyLevel.medium)));
     await tester.pumpAndSettle();
     expect(fake.chatSettings['whatsapp|!room:hs'], {'network': 'whatsapp', 'chat_id': '!room:hs', 'digest_hours': 1, 'notify': 'medium'});
-    expect((c.inboxChats.first.digestHours, c.inboxChats.first.notify), (1, NotifyLevel.medium));
+    expect((c.conversations.first.digestHours, c.conversations.first.notify), (1, NotifyLevel.medium));
     expect(find.textContaining('Messages waiting for a summary never notify'), findsOneWidget);
   });
 

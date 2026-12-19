@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sieve_inbox/src/api.dart';
 import 'package:sieve_inbox/src/controller.dart';
-import 'package:sieve_inbox/src/models.dart';
 import 'package:sieve_inbox/src/ui/home_screen.dart';
 
 import 'fixtures.dart';
@@ -10,12 +9,13 @@ import 'fixtures.dart';
 void main() {
   /// A fake whose Family chat holds [n] messages, ids n..1 (newest first).
   FakeBackend withChat(int n) => FakeBackend()
-    ..inbox.replaceRange(0, 2, [for (var id = n; id >= 1; id--) messageJson(id, text: 'm$id')]);
+    ..inbox.replaceRange(0, 2, [for (var id = n; id >= 1; id--) messageJson(id, text: 'm$id')])
+    ..hidden.clear();
 
   test('a short chat has nothing older', () async {
     final c = InboxController(SieveApi('https://h.example', 't', client: withChat(3).client));
     await c.refresh();
-    await c.openChat(c.inboxChats.single, Folder.inbox);
+    await c.openChat(c.conversations.single);
     expect(c.thread!.messages, hasLength(3));
     expect(c.thread!.hasOlder, isFalse);
   });
@@ -23,7 +23,7 @@ void main() {
   test('a long chat loads a page, then older ones until a short page comes back', () async {
     final c = InboxController(SieveApi('https://h.example', 't', client: withChat(InboxController.pageSize + 3).client));
     await c.refresh();
-    await c.openChat(c.inboxChats.single, Folder.inbox);
+    await c.openChat(c.conversations.single);
     expect(c.thread!.messages, hasLength(InboxController.pageSize));
     expect(c.thread!.hasOlder, isTrue);
     await c.loadOlderInChat();

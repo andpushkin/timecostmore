@@ -49,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/messages", get(list_messages))
         .route("/v1/conversations", get(list_conversations))
         .route("/v1/conversations/read", post(mark_read))
+        .route("/v1/digests", get(list_digests))
         .route("/v1/messages/{id}/show", post(show_message))
         .route("/v1/stream", get(stream))
         .route("/v1/senders", get(list_senders))
@@ -184,11 +185,12 @@ struct ListQuery {
     chat_id: Option<String>,
 }
 
-fn parse_view(view: Option<&str>) -> ApiResult<Verdict> {
+fn parse_view(view: Option<&str>) -> ApiResult<View> {
     match view.unwrap_or("inbox") {
-        "inbox" => Ok(Verdict::Shown),
-        "hidden" => Ok(Verdict::Hidden),
-        other => Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown view {other:?}; use inbox|hidden"))),
+        "inbox" => Ok(View::Inbox),
+        "hidden" => Ok(View::Hidden),
+        "all" => Ok(View::All),
+        other => Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown view {other:?}; use inbox|hidden|all"))),
     }
 }
 
@@ -196,7 +198,14 @@ async fn list_messages(Extension(me): Extension<Session>, Query(q): Query<ListQu
     let view = parse_view(q.view.as_deref())?;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     match (q.network.as_deref(), q.chat_id.as_deref()) {
-        (None, None) => Ok(Json(me.store.list_messages(view, q.before, limit)?)),
+        (None, None) => {
+            let verdict = match view {
+                View::Inbox => Verdict::Shown,
+                View::Hidden => Verdict::Hidden,
+                View::All => return Err(ApiError(StatusCode::BAD_REQUEST, "view=all lists one chat: give network and chat_id".into())),
+            };
+            Ok(Json(me.store.list_messages(verdict, q.before, limit)?))
+        }
         (Some(network), Some(chat)) => Ok(Json(me.store.chat_messages(view, network, chat, q.before, limit)?)),
         _ => Err(ApiError(StatusCode::BAD_REQUEST, "network and chat_id go together".into())),
     }
@@ -211,6 +220,19 @@ struct ConversationsQuery {
 async fn list_conversations(Extension(me): Extension<Session>, Query(q): Query<ConversationsQuery>) -> ApiResult<Json<Vec<Conversation>>> {
     let view = parse_view(q.view.as_deref())?;
     Ok(Json(me.store.conversations(view, q.limit.unwrap_or(200).clamp(1, 500))?))
+}
+
+#[derive(Deserialize)]
+struct DigestsQuery {
+    network: String,
+    chat_id: String,
+    before: Option<i64>,
+    limit: Option<u32>,
+}
+
+/// A chat's summaries, newest first.
+async fn list_digests(Extension(me): Extension<Session>, Query(q): Query<DigestsQuery>) -> ApiResult<Json<Vec<Digest>>> {
+    Ok(Json(me.store.digests(&q.network, &q.chat_id, q.before, q.limit.unwrap_or(50).clamp(1, 200))?))
 }
 
 #[derive(Deserialize)]

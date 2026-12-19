@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../controller.dart';
 import '../models.dart';
+import '../timeline.dart';
 
 String _two(int n) => n.toString().padLeft(2, '0');
 
@@ -91,19 +92,25 @@ class ConversationTile extends StatelessWidget {
     final c = conversation;
     final theme = Theme.of(context);
     final unread = c.unread > 0;
+    final summarized = c.digest != null && c.digest!.toId >= c.last.id;
     return ListTile(
       onTap: onTap,
       leading: ChatAvatar(label: c.label, network: c.network),
       title: Text(c.label,
           maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: unread ? FontWeight.bold : FontWeight.w500)),
       subtitle: Row(children: [
-        if (c.digest != null && c.digest!.toId >= c.last.id) ...[
+        if (summarized) ...[
           Icon(Icons.summarize_outlined, size: 16, color: _urgencyColor(theme, c.digest!.urgency)),
+          const SizedBox(width: 4),
+        ] else if (c.last.isHidden) ...[
+          Icon(Icons.filter_alt_outlined, size: 16, color: theme.colorScheme.outline),
           const SizedBox(width: 4),
         ],
         Expanded(
-          child: Text(c.digest != null && c.digest!.toId >= c.last.id ? c.digest!.summary : c.preview,
-              maxLines: 1, overflow: TextOverflow.ellipsis),
+          child: Text(summarized ? c.digest!.summary : c.preview,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: c.last.isHidden && !summarized ? TextStyle(color: theme.colorScheme.outline, fontStyle: FontStyle.italic) : null),
         ),
       ]),
       trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
@@ -112,6 +119,14 @@ class ConversationTile extends StatelessWidget {
         const SizedBox(height: 4),
         if (unread)
           Badge(label: Text('${c.unread}'), backgroundColor: theme.colorScheme.primary, textColor: theme.colorScheme.onPrimary)
+        else if (c.hidden > 0)
+          Tooltip(
+            message: '${c.hidden} hidden by the AI filter',
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.filter_alt_outlined, size: 14, color: theme.colorScheme.outline),
+              Text('${c.hidden}', style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline)),
+            ]),
+          )
         else
           const SizedBox(height: 16),
       ]),
@@ -133,37 +148,79 @@ String _ago(DateTime t) {
   return shortTime(t);
 }
 
-/// The AI's latest summary of a group chat, pinned above its messages.
-class DigestCard extends StatelessWidget {
-  const DigestCard({super.key, required this.digest, required this.everyHours});
+/// An AI summary standing in for the messages it covers; a tap shows (or folds) them.
+class SummaryRow extends StatelessWidget {
+  const SummaryRow({super.key, required this.digest, required this.loaded, required this.open, required this.onTap});
 
   final Digest digest;
 
-  /// How often the chat is summarized (0: no longer).
-  final int everyHours;
+  /// How many of its messages are loaded (it may cover older ones not loaded yet).
+  final int loaded;
+  final bool open;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final color = _urgencyColor(theme, digest.urgency);
     final urgency = switch (digest.urgency) { Urgency.high => 'Urgent', Urgency.medium => 'Worth a look', Urgency.low => 'Nothing urgent' };
+    final n = digest.count > 0 ? digest.count : loaded;
     return Card(
-      margin: const EdgeInsets.fromLTRB(10, 8, 10, 0),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Icon(Icons.summarize_outlined, size: 18, color: color),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text('AI summary · ${_ago(digest.createdTime)}${everyHours > 0 ? ' · every $everyHours h' : ''}',
-                  style: theme.textTheme.labelMedium),
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Icon(Icons.summarize_outlined, size: 18, color: color),
+              const SizedBox(width: 6),
+              Expanded(child: Text('AI summary · ${_ago(digest.createdTime)}', style: theme.textTheme.labelMedium)),
+              Text(urgency, style: theme.textTheme.labelMedium?.copyWith(color: color, fontWeight: FontWeight.w600)),
+            ]),
+            const SizedBox(height: 6),
+            Text(digest.summary),
+            Align(
+              alignment: Alignment.centerRight,
+              child: Text(open ? 'Hide messages' : 'Show ${n == 1 ? 'the message' : 'all $n messages'}',
+                  style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.primary)),
             ),
-            Text(urgency, style: theme.textTheme.labelMedium?.copyWith(color: color, fontWeight: FontWeight.w600)),
           ]),
-          const SizedBox(height: 6),
-          Text(digest.summary),
-        ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// A row standing in for messages next to each other that the AI hid; a tap shows (or folds) them.
+class HiddenRow extends StatelessWidget {
+  const HiddenRow({super.key, required this.messages, required this.open, required this.onTap});
+
+  /// Newest first.
+  final List<StoredMessage> messages;
+  final bool open;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.outline;
+    final n = messages.length;
+    final reasons = {for (final m in messages) if ((m.aiReason ?? '').isNotEmpty) m.aiReason!}.take(2).join('; ');
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: ActionChip(
+          avatar: Icon(open ? Icons.expand_less : Icons.filter_alt_outlined, size: 18, color: muted),
+          label: Text(
+            open ? 'Hide again' : '$n ${n == 1 ? 'message' : 'messages'} hidden by AI${reasons.isEmpty ? '' : ' · $reasons'} · Show',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: muted),
+          ),
+          onPressed: onTap,
+        ),
       ),
     );
   }
@@ -300,17 +357,20 @@ class MessageBubble extends StatelessWidget {
   }
 }
 
-/// A conversation: its messages as bubbles, oldest at the top, and a box to answer at the bottom.
+/// A conversation: all its messages as bubbles, oldest at the top, and a box to answer at the bottom. Messages
+/// the AI hid fold into one row, and a summary stands in for the messages it covers; a tap opens either.
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, required this.controller, required this.conversation, required this.view});
+  const ChatScreen({super.key, required this.controller, required this.conversation});
 
   static const composerKey = Key('chat-composer');
   static const settingsKey = Key('chat-settings');
   static const sendKey = Key('chat-send');
 
+  /// The row standing in for a timeline item (hidden messages or a summary).
+  static Key foldKey(TimelineItem item) => Key('fold-${item.key}');
+
   final InboxController controller;
   final Conversation conversation;
-  final Folder view;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -321,13 +381,18 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _sending = false;
   ChatThread? _mine;
 
+  /// Rows (hidden messages, summaries) opened to show their messages.
+  final _open = <String>{};
+
+  void _toggle(TimelineItem item) => setState(() => _open.contains(item.key) ? _open.remove(item.key) : _open.add(item.key));
+
   @override
   void initState() {
     super.initState();
     // After this frame: opening notifies listeners, which must not happen while the route is being built.
     scheduleMicrotask(() async {
       if (!mounted) return;
-      final open = widget.controller.openChat(widget.conversation, widget.view);
+      final open = widget.controller.openChat(widget.conversation);
       _mine = widget.controller.thread;
       await open;
     });
@@ -365,7 +430,7 @@ class _ChatScreenState extends State<ChatScreen> {
       listenable: c,
       builder: (context, _) {
         final open = c.thread;
-        final t = open != null && open.view == widget.view && open.conversation.network == conv.network && open.conversation.chatId == conv.chatId
+        final t = open != null && open.conversation.network == conv.network && open.conversation.chatId == conv.chatId
             ? open
             : null;
         final messages = t?.messages ?? const <StoredMessage>[];
@@ -373,6 +438,7 @@ class _ChatScreenState extends State<ChatScreen> {
         final current = t?.conversation ?? conv;
         final group = (current.group ?? false) || messages.any((m) => !m.isOutgoing && m.senderLabel != label);
         final network = conv.network.isEmpty ? '' : conv.network[0].toUpperCase() + conv.network.substring(1);
+        final items = buildTimeline(messages, t?.digests ?? const []);
         final extra = t != null && (t.hasOlder || t.loadingOlder) ? 1 : 0;
         return Scaffold(
           appBar: AppBar(
@@ -383,45 +449,37 @@ class _ChatScreenState extends State<ChatScreen> {
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  Text(
-                      widget.view == Folder.hidden
-                          ? '$network · hidden by the AI filter'
-                          : current.digestHours > 0
-                              ? '$network · AI summary every ${current.digestHours} h'
-                              : network,
+                  Text(current.digestHours > 0 ? '$network · AI summary every ${current.digestHours} h' : network,
                       style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
                 ]),
               ),
             ]),
             actions: [
-              if (widget.view == Folder.inbox)
-                IconButton(
-                  key: ChatScreen.settingsKey,
-                  tooltip: 'Chat settings',
-                  icon: const Icon(Icons.tune),
-                  onPressed: () => showModalBottomSheet<void>(
-                    context: context,
-                    isScrollControlled: true,
-                    showDragHandle: true,
-                    builder: (_) => ChatSettingsSheet(controller: c, conversation: current),
-                  ),
+              IconButton(
+                key: ChatScreen.settingsKey,
+                tooltip: 'Chat settings',
+                icon: const Icon(Icons.tune),
+                onPressed: () => showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  showDragHandle: true,
+                  builder: (_) => ChatSettingsSheet(controller: c, conversation: current),
                 ),
+              ),
             ],
           ),
           body: Column(children: [
-            if (widget.view == Folder.inbox && current.digest != null)
-              DigestCard(digest: current.digest!, everyHours: current.digestHours),
             Expanded(
               child: t == null || (t.loading && messages.isEmpty)
                   ? const Center(child: CircularProgressIndicator())
                   : messages.isEmpty
-                      ? Center(child: Text(widget.view == Folder.hidden ? 'Nothing hidden here' : 'No messages here'))
+                      ? const Center(child: Text('No messages here'))
                       : ListView.builder(
                           reverse: true,
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          itemCount: messages.length + extra,
+                          itemCount: items.length + extra,
                           itemBuilder: (context, i) {
-                            if (i == messages.length) {
+                            if (i == items.length) {
                               return Center(
                                 child: t.loadingOlder
                                     ? const Padding(
@@ -431,21 +489,17 @@ class _ChatScreenState extends State<ChatScreen> {
                                     : TextButton(onPressed: c.loadOlderInChat, child: const Text('Load older')),
                               );
                             }
-                            final m = messages[i];
-                            final older = i + 1 < messages.length ? messages[i + 1] : null;
-                            final newDay = older == null || !_sameDay(older.sentTime, m.sentTime);
-                            final bubble = MessageBubble(
-                              message: m,
-                              showSender: group,
-                              onAlwaysShow: m.isHidden && !c.readOnly ? () => c.alwaysShow(m) : null,
-                            );
-                            if (!newDay) return bubble;
+                            final item = items[i];
+                            final older = i + 1 < items.length ? items[i + 1].messages.first : null;
+                            final first = item.messages.last;
+                            final body = _item(c, item, group);
+                            if (older != null && _sameDay(older.sentTime, first.sentTime)) return body;
                             return Column(children: [
                               Padding(
                                 padding: const EdgeInsets.symmetric(vertical: 8),
-                                child: Chip(label: Text(_dayLabel(m.sentTime)), visualDensity: VisualDensity.compact),
+                                child: Chip(label: Text(_dayLabel(first.sentTime)), visualDensity: VisualDensity.compact),
                               ),
-                              bubble,
+                              body,
                             ]);
                           },
                         ),
@@ -457,6 +511,25 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  /// One timeline item: a message, or a folded row that opens to show its messages (oldest first).
+  Widget _item(InboxController c, TimelineItem item, bool group) {
+    Widget bubble(StoredMessage m) => MessageBubble(
+          message: m,
+          showSender: group,
+          onAlwaysShow: m.isHidden && !c.readOnly ? () => c.alwaysShow(m) : null,
+        );
+    final open = _open.contains(item.key);
+    final row = switch (item) {
+      MessageItem() => null,
+      HiddenRun(:final messages) => HiddenRow(key: ChatScreen.foldKey(item), messages: messages, open: open, onTap: () => _toggle(item)),
+      SummaryBlock(:final digest, :final messages) =>
+        SummaryRow(key: ChatScreen.foldKey(item), digest: digest, loaded: messages.length, open: open, onTap: () => _toggle(item)),
+    };
+    if (row == null) return bubble(item.messages.single);
+    if (!open) return row;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [row, for (final m in item.messages.reversed) bubble(m)]);
+  }
+
   Widget _footer(BuildContext context, ChatThread t) {
     final c = widget.controller;
     final theme = Theme.of(context);
@@ -464,7 +537,6 @@ class _ChatScreenState extends State<ChatScreen> {
           padding: const EdgeInsets.all(12),
           child: Text(s, textAlign: TextAlign.center, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline)),
         );
-    if (t.view == Folder.hidden) return const SizedBox.shrink();
     if (c.readOnly) return note('Read-only view: replies are off');
     if (!t.canReply) return note('This chat came in through the forwarder, so it cannot be answered from here');
     return SafeArea(

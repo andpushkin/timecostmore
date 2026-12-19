@@ -125,6 +125,14 @@ class SieveApi {
     return _list(r).map(StoredMessage.fromJson).toList();
   }
 
+  /// A chat's summaries, newest first (older than summary [before] if given); empty from an older server.
+  Future<List<Digest>> digests(String network, String chatId, {int? before, int limit = 50}) async {
+    final r = await _send('GET', '/v1/digests',
+        query: {'network': network, 'chat_id': chatId, if (before != null) 'before': '$before', 'limit': '$limit'}, allowNotFound: true);
+    if (r.statusCode == 404) return const [];
+    return _list(r).map(Digest.fromJson).toList();
+  }
+
   /// The chat has been read up to message [lastId].
   Future<void> markRead(String network, String chatId, int lastId) =>
       _send('POST', '/v1/conversations/read', body: {'network': network, 'chat_id': chatId, 'last_id': lastId});

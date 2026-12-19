@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sieve_inbox/src/api.dart';
 import 'package:sieve_inbox/src/controller.dart';
-import 'package:sieve_inbox/src/models.dart';
 import 'package:sieve_inbox/src/ui/chat_screen.dart';
 import 'package:sieve_inbox/src/ui/home_screen.dart';
 
@@ -23,6 +22,8 @@ void main() {
     return c;
   }
 
+  Finder familyUnread(String n) => find.descendant(of: find.byKey(const Key('conversation-whatsapp-!room:hs')), matching: find.text(n));
+
   Future<void> open(WidgetTester tester, String chat) async {
     await tester.tap(find.text(chat));
     await tester.pumpAndSettle();
@@ -36,7 +37,7 @@ void main() {
     expect(find.text('Alex: deploy?'), findsOneWidget, reason: 'in a group, the preview names the sender');
     expect(find.text('Mom: second'), findsOneWidget);
     expect(find.text('first'), findsNothing, reason: 'only the latest message is previewed');
-    expect(find.text('2'), findsOneWidget, reason: 'Family has two unread');
+    expect(familyUnread('2'), findsOneWidget, reason: 'Family has two unread');
   });
 
   testWidgets('a chat opens as a conversation, oldest at the top, and is then read', (tester) async {
@@ -48,10 +49,10 @@ void main() {
     expect(find.text('second'), findsOneWidget);
     expect(find.text('deploy?'), findsNothing, reason: "another chat's message");
     expect(tester.getTopLeft(find.text('first')).dy, lessThan(tester.getTopLeft(find.text('second')).dy));
-    expect(fake.reads['whatsapp|!room:hs'], 2);
+    expect(fake.reads['whatsapp|!room:hs'], 3, reason: 'read up to the newest message, the hidden one included');
     await tester.pageBack();
     await tester.pumpAndSettle();
-    expect(find.text('2'), findsNothing, reason: 'no unread left');
+    expect(familyUnread('2'), findsNothing, reason: 'no unread left');
   });
 
   testWidgets('a reply typed in the chat is sent and shows as mine', (tester) async {
@@ -66,7 +67,7 @@ void main() {
     ]);
     expect(find.text('On my way'), findsOneWidget);
     expect(tester.widget<TextField>(find.byKey(ChatScreen.composerKey)).controller!.text, isEmpty);
-    expect(c.inboxChats.first.preview, 'You: On my way');
+    expect(c.conversations.first.preview, 'You: On my way');
   });
 
   testWidgets('a failed reply keeps the text and says why', (tester) async {
@@ -99,40 +100,66 @@ void main() {
     expect(fake.reads, isEmpty);
   });
 
-  testWidgets('hidden chats explain why, and a sender can be let through', (tester) async {
+  testWidgets('hidden messages fold into one row in their chat; a tap shows them, and a sender can be let through', (tester) async {
     final fake = FakeBackend();
     final c = await home(tester, fake);
-    await tester.tap(find.text('Hidden'));
-    await tester.pumpAndSettle();
-    expect(find.text('Mom: SALE'), findsOneWidget);
+    expect(find.text('Hidden'), findsNothing, reason: 'no separate folder: one list of chats');
+    expect(find.text('Mom: second'), findsOneWidget, reason: 'the preview skips the hidden message');
     await open(tester, 'Family');
+    expect(find.text('SALE'), findsNothing, reason: 'folded');
+    final fold = find.textContaining('1 message hidden by AI');
+    expect(fold, findsOneWidget);
+    expect(find.textContaining('promo'), findsOneWidget, reason: 'the row says why');
+    await tester.tap(fold);
+    await tester.pumpAndSettle();
     expect(find.text('SALE'), findsOneWidget);
-    expect(find.textContaining('promo'), findsOneWidget);
-    expect(find.byKey(ChatScreen.composerKey), findsNothing, reason: 'answer from the inbox');
+    expect(find.text('AI: promo'), findsOneWidget);
+    expect(tester.getTopLeft(find.text('second')).dy, lessThan(tester.getTopLeft(find.text('SALE')).dy), reason: 'in its place in time');
+    expect(find.byKey(ChatScreen.composerKey), findsOneWidget, reason: 'the chat can be answered');
     await tester.tap(find.text('Always show this sender'));
     await tester.pumpAndSettle();
     expect(fake.rules.single, containsPair('policy', 'allow'));
     expect(fake.hidden, isEmpty);
-    expect(find.text('SALE'), findsNothing, reason: 'it left the hidden folder');
-    expect(c.hiddenChats, isEmpty);
-    expect(c.inboxChats.single.last.id, 3);
+    expect(find.text('SALE'), findsOneWidget, reason: 'still there, now as a normal message');
+    expect(find.textContaining('hidden by AI'), findsNothing);
+    expect((c.conversations.single.last.id, c.conversations.single.hidden), (3, 0));
+  });
+
+  testWidgets('hidden messages can be folded again', (tester) async {
+    await home(tester, FakeBackend());
+    await open(tester, 'Family');
+    await tester.tap(find.textContaining('hidden by AI'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Hide again'));
+    await tester.pumpAndSettle();
+    expect(find.text('SALE'), findsNothing);
+  });
+
+  testWidgets('a chat with only hidden messages is listed after the others, marked as hidden', (tester) async {
+    final fake = twoChats()
+      ..hidden.add(messageJson(7, text: 'WIN A PRIZE', verdict: 'hidden', reason: 'spam', chatId: '!ads:hs', chatName: 'Ads', senderName: 'Ads'));
+    await home(tester, fake);
+    expect(find.text('Ads'), findsOneWidget);
+    expect(tester.getTopLeft(find.text('Family')).dy, lessThan(tester.getTopLeft(find.text('Ads')).dy));
+    final preview = tester.widget<Text>(find.text('WIN A PRIZE'));
+    expect(preview.style?.fontStyle, FontStyle.italic);
   });
 
   test('live messages move their chat to the top as unread, or join the open chat', () async {
     final fake = twoChats();
     final c = InboxController(SieveApi('https://h.example', 't', client: fake.client));
     await c.refresh();
-    expect(c.inboxChats.first.chatId, '!work:hs');
+    expect(c.conversations.first.chatId, '!work:hs');
     fake.sseBody = 'event: message\ndata: ${jsonEncode(messageJson(9, text: 'pushed'))}\n\n';
     await c.runLiveOnce();
-    expect(c.inboxChats.first.chatId, '!room:hs');
-    expect((c.inboxChats.first.preview, c.inboxChats.first.unread), ('Mom: pushed', 3));
+    expect(c.conversations.first.chatId, '!room:hs');
+    expect((c.conversations.first.preview, c.conversations.first.unread), ('Mom: pushed', 3));
 
-    await c.openChat(c.inboxChats.first, Folder.inbox);
+    await c.openChat(c.conversations.first);
     fake.sseBody = 'event: message\ndata: ${jsonEncode(messageJson(10, text: 'again'))}\n\n';
     await c.runLiveOnce();
     expect(c.thread!.messages.first.text, 'again');
-    expect(c.inboxChats.first.unread, 0, reason: 'the open chat is being read');
+    expect(c.conversations.first.unread, 0, reason: 'the open chat is being read');
     expect(fake.reads['whatsapp|!room:hs'], 10);
   });
 }

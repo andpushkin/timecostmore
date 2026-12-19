@@ -59,8 +59,9 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    await tab('Hidden');
     await tester.tap(find.text('Family'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('hidden by AI'));
     await tester.pumpAndSettle();
     expect(find.text('SALE'), findsOneWidget);
     expect(find.text('Always show this sender'), findsNothing);

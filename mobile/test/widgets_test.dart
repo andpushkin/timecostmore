@@ -40,7 +40,7 @@ void main() {
     expect(box.center.dx, greaterThan(400), reason: 'right side of an 800 px screen');
   });
 
-  testWidgets('home: tabs show inbox, hidden, contacts; contact policy can be changed', (tester) async {
+  testWidgets('home: tabs show chats and contacts; contact policy can be changed', (tester) async {
     final backend = FakeBackend();
     final c = InboxController(SieveApi('https://h', 't', client: backend.client));
     await c.refresh();
@@ -49,9 +49,7 @@ void main() {
     expect(find.text('Family'), findsOneWidget);
     expect(find.text('Mom: second'), findsOneWidget);
 
-    await tester.tap(find.text('Hidden'));
-    await tester.pumpAndSettle();
-    expect(find.text('Mom: SALE'), findsOneWidget);
+    expect(find.text('Hidden'), findsNothing, reason: 'hidden messages stay in their chats');
 
     await tester.tap(find.text('Contacts'));
     await tester.pumpAndSettle();

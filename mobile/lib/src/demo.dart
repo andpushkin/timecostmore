@@ -19,21 +19,33 @@ List<Map<String, dynamic>> conversationsOf(Iterable<Map<String, dynamic>> messag
       () {
         final ms = e.value..sort((a, b) => (b['id'] as int).compareTo(a['id'] as int));
         final readUpTo = reads?[e.key] ?? 0;
+        // Like the server: the preview is the latest message not hidden, if there is one.
+        final seen = ms.where((m) => m['verdict'] != 'hidden');
         return <String, dynamic>{
           'network': ms.first['network'],
           'chat_id': ms.first['chat_id'],
           'chat_name': ms.first['chat_name'],
-          'last': ms.first,
+          'last': seen.isEmpty ? ms.first : seen.first,
           'count': ms.length,
+          'hidden': ms.length - seen.length,
           'unread': reads == null ? 0 : ms.where((m) => m['verdict'] == 'shown' && (m['id'] as int) > readUpTo).length,
           'group': ms.any((m) => m['chat_name'] != null && m['chat_name'] != m['sender_name'] && m['verdict'] != 'sent'),
           'digest_hours': settings[e.key]?['digest_hours'] ?? 0,
           'notify': settings[e.key]?['notify'] ?? 'all',
           'digest': digests[e.key],
+          'seen': seen.isNotEmpty,
         };
       }()
   ];
-  out.sort((a, b) => ((b['last'] as Map)['id'] as int).compareTo((a['last'] as Map)['id'] as int));
+  // Chats with something visible first, then the most recently active.
+  int rank(Map<String, dynamic> c) => c['seen'] == true ? 1 : 0;
+  out.sort((a, b) {
+    final bySeen = rank(b).compareTo(rank(a));
+    return bySeen != 0 ? bySeen : ((b['last'] as Map)['id'] as int).compareTo((a['last'] as Map)['id'] as int);
+  });
+  for (final c in out) {
+    c.remove('seen');
+  }
   return out;
 }
 
@@ -285,10 +297,15 @@ class DemoBackend {
             {'network': e.key, 'name': _networkNames[e.key], 'available': true, 'logins': List<String>.of(e.value)}
         ]);
       case 'GET /v1/conversations':
-        final hiddenView = q['view'] == 'hidden';
-        return _json(200,
-            conversationsOf(_messages.where((m) => hiddenView ? m['verdict'] == 'hidden' : m['verdict'] != 'hidden'), hiddenView ? null : _reads,
+        final view = q['view'];
+        return _json(
+            200,
+            conversationsOf(
+                _messages.where((m) => switch (view) { 'hidden' => m['verdict'] == 'hidden', 'all' => true, _ => m['verdict'] != 'hidden' }),
+                view == 'hidden' ? null : _reads,
                 settings: _chatSettings));
+      case 'GET /v1/digests':
+        return _json(200, const []);
       case 'PUT /v1/chat-settings':
         final b = jsonDecode(text) as Map<String, dynamic>;
         _chatSettings['${b['network']}|${b['chat_id']}'] = b;
@@ -299,7 +316,11 @@ class DemoBackend {
         _reads[k] = max(_reads[k] ?? 0, b['last_id'] as int);
         return _empty(204);
       case 'GET /v1/messages':
-        final verdicts = q['view'] == 'hidden' ? {'hidden'} : {'shown', if (q['chat_id'] != null) 'sent'};
+        final verdicts = switch (q['view']) {
+          'hidden' => {'hidden'},
+          'all' => {'shown', 'sent', 'hidden'},
+          _ => {'shown', if (q['chat_id'] != null) 'sent'},
+        };
         final before = int.tryParse(q['before'] ?? '');
         final limit = int.tryParse(q['limit'] ?? '') ?? 50;
         final list = _messages

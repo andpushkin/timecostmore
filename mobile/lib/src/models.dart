@@ -5,7 +5,8 @@ enum Policy { allow, ai, block }
 
 enum Scope { sender, chat }
 
-enum Folder { inbox, hidden }
+/// Which messages a list shows: the inbox, the hidden ones, or all of them (a chat as it really is).
+enum Folder { inbox, hidden, all }
 
 /// How pressing something is, as the AI judges it.
 enum Urgency { low, medium, high }
@@ -45,7 +46,9 @@ class Digest {
     required this.chatId,
     required this.summary,
     required this.urgency,
+    this.fromId = 0,
     required this.toId,
+    this.count = 0,
     required this.createdAt,
   });
 
@@ -55,8 +58,10 @@ class Digest {
   final String summary;
   final Urgency urgency;
 
-  /// The newest message it covers.
+  /// The oldest (0: not known) and newest message it covers, and how many it covers (0: not known).
+  final int fromId;
   final int toId;
+  final int count;
   final int createdAt;
 
   DateTime get createdTime => DateTime.fromMillisecondsSinceEpoch(createdAt);
@@ -67,7 +72,9 @@ class Digest {
         chatId: j['chat_id'] as String,
         summary: j['summary'] as String,
         urgency: _urgency(j['urgency']) ?? Urgency.low,
+        fromId: (j['from_id'] as int?) ?? 0,
         toId: j['to_id'] as int,
+        count: (j['count'] as int?) ?? 0,
         createdAt: j['created_at'] as int,
       );
 
@@ -77,7 +84,9 @@ class Digest {
         'chat_id': chatId,
         'summary': summary,
         'urgency': urgency.name,
+        'from_id': fromId,
         'to_id': toId,
+        'count': count,
         'created_at': createdAt,
       };
 }
@@ -288,6 +297,7 @@ class Conversation {
     this.chatName,
     required this.last,
     required this.count,
+    this.hidden = 0,
     required this.unread,
     this.group,
     this.digestHours = 0,
@@ -300,6 +310,9 @@ class Conversation {
   final String? chatName;
   final StoredMessage last;
   final int count;
+
+  /// Of [count], how many the AI or a rule hid.
+  final int hidden;
   final int unread;
 
   /// What the server says (from the bridge, or guessed); null from an older server.
@@ -335,6 +348,7 @@ class Conversation {
         chatName: j['chat_name'] as String?,
         last: StoredMessage.fromJson(j['last'] as Map<String, dynamic>),
         count: j['count'] as int,
+        hidden: (j['hidden'] as int?) ?? 0,
         unread: j['unread'] as int,
         group: j['group'] as bool?,
         digestHours: (j['digest_hours'] as int?) ?? 0,
@@ -345,6 +359,7 @@ class Conversation {
   Conversation copyWith({
     StoredMessage? last,
     int? count,
+    int? hidden,
     int? unread,
     int? digestHours,
     NotifyLevel? notify,
@@ -356,6 +371,7 @@ class Conversation {
         chatName: chatName,
         last: last ?? this.last,
         count: count ?? this.count,
+        hidden: hidden ?? this.hidden,
         unread: unread ?? this.unread,
         group: group,
         digestHours: digestHours ?? this.digestHours,

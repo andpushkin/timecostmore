@@ -28,9 +28,8 @@ void main() {
 
   test('refresh loads every tab', () async {
     await c.refresh();
-    expect(c.inboxChats.single.last.id, 2);
-    expect(c.hiddenChats.single.last.aiReason, 'promo');
-    expect(c.hiddenCount, 1);
+    final chat = c.conversations.single;
+    expect((chat.last.id, chat.count, chat.hidden), (2, 3, 1), reason: 'one list; the preview is the latest message not hidden');
     expect(c.senders.single.displayName, 'Mom');
     expect(c.settings?.defaultPolicy, Policy.ai);
     expect(c.error, isNull);
@@ -55,26 +54,39 @@ void main() {
     expect(backend.rules, isEmpty);
   });
 
-  test('alwaysShow on a hidden message adds an allow rule and moves it to the inbox', () async {
+  test('a chat opens with all its messages, hidden ones too', () async {
     await c.refresh();
-    await c.openChat(c.hiddenChats.single, Folder.hidden);
-    await c.alwaysShow(c.thread!.messages.single);
+    await c.openChat(c.conversations.single);
+    expect(c.thread!.messages.map((m) => (m.id, m.isHidden)), [(3, true), (2, false), (1, false)]);
+    expect(backend.requests.where((r) => r.url.path == '/v1/messages').last.url.queryParameters['view'], 'all');
+  });
+
+  test('alwaysShow on a hidden message adds an allow rule and shows it where it is', () async {
+    await c.refresh();
+    await c.openChat(c.conversations.single);
+    await c.alwaysShow(c.thread!.messages.firstWhere((m) => m.isHidden));
     expect(backend.rules.single, containsPair('policy', 'allow'));
     expect(backend.rules.single, containsPair('key', '@whatsapp_1:hs'));
     expect(backend.requests.any((r) => r.method == 'POST' && r.url.path == '/v1/messages/3/show'), isTrue);
     expect(backend.hidden, isEmpty, reason: 'un-hidden on the server, not just locally');
-    expect(c.hiddenChats, isEmpty);
-    expect(c.thread!.messages, isEmpty);
-    expect(c.inboxChats.single.last.id, 3);
-    expect(c.inboxChats.single.last.isHidden, isFalse);
+    expect(c.thread!.messages.map((m) => (m.id, m.isHidden)), [(3, false), (2, false), (1, false)]);
+    expect((c.conversations.single.last.id, c.conversations.single.hidden), (3, 0));
   });
 
   test('a live session updates the chat a pushed message belongs to', () async {
     await c.refresh();
     backend.sseBody = 'event: message\ndata: ${jsonEncode(messageJson(9, text: 'pushed'))}\n\n';
     await c.runLiveOnce();
-    expect(c.inboxChats.single.last.text, 'pushed');
-    expect(c.inboxChats.single.count, 3);
+    expect(c.conversations.single.last.text, 'pushed');
+    expect(c.conversations.single.count, 4);
+  });
+
+  test('a hidden message arriving live counts in its chat but does not replace the preview', () async {
+    await c.refresh();
+    backend.sseBody = 'event: message\ndata: ${jsonEncode(messageJson(9, text: 'ad', verdict: 'hidden', reason: 'promo'))}\n\n';
+    await c.runLiveOnce();
+    final chat = c.conversations.single;
+    expect((chat.last.id, chat.count, chat.hidden, chat.unread), (2, 4, 2, 2));
   });
 
   test('saveSettings persists and updates state', () async {

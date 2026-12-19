@@ -42,7 +42,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  static const _accountsTab = 3;
+  static const _accountsTab = 2;
 
   int _tab = 0;
 
@@ -116,9 +116,8 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
           Expanded(child: switch (_tab) {
-            0 => _ChatList(controller: c, view: Folder.inbox),
-            1 => _ChatList(controller: c, view: Folder.hidden),
-            2 => _ContactsTab(controller: c),
+            0 => _ChatList(controller: c),
+            1 => _ContactsTab(controller: c),
             _accountsTab => AccountsView(controller: c),
             _ => _SettingsTab(
                 controller: c,
@@ -135,14 +134,13 @@ class _HomeScreenState extends State<HomeScreen> {
             _tab = i;
           }),
           destinations: [
-            const NavigationDestination(icon: Icon(Icons.inbox), label: 'Inbox'),
             NavigationDestination(
               icon: Badge(
-                isLabelVisible: c.hiddenCount > 0,
-                label: Text('${c.hiddenCount}'),
-                child: const Icon(Icons.filter_alt),
+                isLabelVisible: c.unreadChats > 0,
+                label: Text('${c.unreadChats}'),
+                child: const Icon(Icons.chat_bubble_outline),
               ),
-              label: 'Hidden',
+              label: 'Messages',
             ),
             const NavigationDestination(icon: Icon(Icons.people), label: 'Contacts'),
             NavigationDestination(
@@ -157,22 +155,21 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-/// The chats of one folder, most recently active first; a tap opens the conversation.
+/// Every chat, those with something to read first; a tap opens the conversation with all its messages.
 class _ChatList extends StatelessWidget {
-  const _ChatList({required this.controller, required this.view});
+  const _ChatList({required this.controller});
 
   final InboxController controller;
-  final Folder view;
 
   @override
   Widget build(BuildContext context) {
-    final chats = view == Folder.inbox ? controller.inboxChats : controller.hiddenChats;
+    final chats = controller.conversations;
     return RefreshIndicator(
       onRefresh: controller.refresh,
       child: chats.isEmpty
           ? ListView(children: [
               const SizedBox(height: 120),
-              Center(child: Text(view == Folder.inbox ? 'No messages yet' : 'Nothing hidden')),
+              const Center(child: Text('No messages yet')),
             ])
           : ListView.builder(
               itemCount: chats.length,
@@ -182,7 +179,7 @@ class _ChatList extends StatelessWidget {
                 onTap: () => Navigator.push(
                   context,
                   MaterialPageRoute<void>(
-                    builder: (_) => ChatScreen(controller: controller, conversation: chats[i], view: view),
+                    builder: (_) => ChatScreen(controller: controller, conversation: chats[i]),
                   ),
                 ),
               ),
