@@ -1,13 +1,21 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../api.dart';
 import '../controller.dart';
 import '../models.dart';
 import 'accounts_screen.dart';
 import 'message_tile.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.controller, required this.onSignOut, this.demo = false});
+  const HomeScreen({
+    super.key,
+    required this.controller,
+    required this.onSignOut,
+    this.demo = false,
+    this.onViewAccount,
+    this.onBackToOwn,
+  });
 
   static const instructionsKey = Key('ai-instructions');
   static const forwarderKey = Key('forwarder-token');
@@ -17,6 +25,12 @@ class HomeScreen extends StatefulWidget {
 
   /// Running on built-in sample data.
   final bool demo;
+
+  /// Super account: switch to a read-only session in another account.
+  final void Function(AuthSession)? onViewAccount;
+
+  /// Leave a read-only view and return to the super account.
+  final VoidCallback? onBackToOwn;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -75,6 +89,16 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         body: Column(children: [
+          if (c.account?.readOnly ?? false)
+            Material(
+              color: Theme.of(context).colorScheme.tertiaryContainer,
+              child: ListTile(
+                dense: true,
+                leading: const Icon(Icons.visibility),
+                title: Text('Viewing ${_name(c.account!)} (read-only)'),
+                trailing: TextButton(onPressed: widget.onBackToOwn, child: const Text('Back to my account')),
+              ),
+            ),
           if (c.error != null)
             Material(
               color: Theme.of(context).colorScheme.errorContainer,
@@ -91,7 +115,12 @@ class _HomeScreenState extends State<HomeScreen> {
             1 => _MessageList(controller: c, view: Folder.hidden),
             2 => _ContactsTab(controller: c),
             _accountsTab => AccountsView(controller: c),
-            _ => _SettingsTab(controller: c, onSignOut: widget.onSignOut),
+            _ => _SettingsTab(
+                controller: c,
+                onSignOut: widget.onSignOut,
+                onViewAccount: widget.onViewAccount,
+                onBackToOwn: widget.onBackToOwn,
+              ),
           }),
         ]),
         bottomNavigationBar: NavigationBar(
@@ -276,10 +305,12 @@ class PolicyPicker extends StatelessWidget {
 }
 
 class _SettingsTab extends StatefulWidget {
-  const _SettingsTab({required this.controller, required this.onSignOut});
+  const _SettingsTab({required this.controller, required this.onSignOut, this.onViewAccount, this.onBackToOwn});
 
   final InboxController controller;
   final VoidCallback onSignOut;
+  final void Function(AuthSession)? onViewAccount;
+  final VoidCallback? onBackToOwn;
 
   @override
   State<_SettingsTab> createState() => _SettingsTabState();
@@ -329,8 +360,26 @@ class _SettingsTabState extends State<_SettingsTab> {
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.account_circle, size: 40),
-            title: Text(account.email ?? account.name ?? 'Account ${account.id}'),
-            subtitle: Text(account.google ? 'Signed in with Google' : 'Signed in with email'),
+            title: Text(_name(account)),
+            subtitle: Text(account.readOnly
+                ? 'Viewed read-only by the super account'
+                : account.google
+                    ? 'Signed in with Google'
+                    : 'Signed in with email'),
+          ),
+        if (account != null && account.admin && !account.readOnly)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.admin_panel_settings),
+            title: const Text('All accounts'),
+            subtitle: const Text('Open any account read-only'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute<void>(
+                builder: (_) => AllAccountsScreen(api: c.api, onOpen: (s) => widget.onViewAccount?.call(s)),
+              ),
+            ),
           ),
         const SizedBox(height: 8),
         Text('Unknown senders', style: Theme.of(context).textTheme.titleMedium),
@@ -383,9 +432,76 @@ class _SettingsTabState extends State<_SettingsTab> {
           leading: const Icon(Icons.dns),
           title: const Text('Server'),
           subtitle: Text(c.api.base.toString()),
-          trailing: TextButton(onPressed: widget.onSignOut, child: const Text('Sign out')),
+          trailing: account?.readOnly ?? false
+              ? TextButton(onPressed: widget.onBackToOwn, child: const Text('Back to my account'))
+              : TextButton(onPressed: widget.onSignOut, child: const Text('Sign out')),
         ),
       ],
+    );
+  }
+}
+
+String _name(Account a) => a.email ?? a.name ?? 'Account ${a.id}';
+
+/// The super account's list of every account; tapping one opens it read-only.
+class AllAccountsScreen extends StatefulWidget {
+  const AllAccountsScreen({super.key, required this.api, required this.onOpen});
+
+  final SieveApi api;
+  final void Function(AuthSession) onOpen;
+
+  @override
+  State<AllAccountsScreen> createState() => _AllAccountsScreenState();
+}
+
+class _AllAccountsScreenState extends State<AllAccountsScreen> {
+  late final Future<List<Account>> _accounts = widget.api.adminAccounts();
+  String? _error;
+
+  Future<void> _open(Account a) async {
+    try {
+      final session = await widget.api.viewAccount(a.id);
+      if (!mounted) return;
+      Navigator.pop(context);
+      widget.onOpen(session);
+    } on ApiException catch (e) {
+      setState(() => _error = e.message);
+    } catch (e) {
+      setState(() => _error = 'Could not reach the server ($e)');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('All accounts')),
+      body: FutureBuilder<List<Account>>(
+        future: _accounts,
+        builder: (context, snap) {
+          if (snap.hasError) return Center(child: Text('Could not load accounts (${snap.error})'));
+          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          return ListView(children: [
+            if (_error != null)
+              Material(
+                color: Theme.of(context).colorScheme.errorContainer,
+                child: ListTile(dense: true, title: Text(_error!)),
+              ),
+            for (final a in snap.data!)
+              ListTile(
+                leading: Icon(a.admin ? Icons.admin_panel_settings : Icons.account_circle),
+                title: Text(_name(a)),
+                subtitle: Text([
+                  if (a.name != null && a.email != null) a.name!,
+                  if (a.google) 'Google',
+                  if (a.hasPassword) 'password',
+                  if (a.admin) 'super account',
+                ].join(' · ')),
+                trailing: const Icon(Icons.visibility),
+                onTap: () => _open(a),
+              ),
+          ]);
+        },
+      ),
     );
   }
 }

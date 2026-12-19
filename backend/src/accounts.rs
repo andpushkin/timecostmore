@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 pub const DAY_MS: i64 = 86_400_000;
 const SESSION_DAYS: i64 = 90;
 const EXTEND_BELOW_DAYS: i64 = 60;
+/// How long the super account may look into another account per "view" (never extended).
+const VIEW_MS: i64 = 12 * 3_600_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Account {
@@ -20,6 +22,15 @@ pub struct Account {
     pub google_sub: Option<String>,
     pub matrix_user_id: Option<String>,
     pub matrix_created_at: Option<i64>,
+    /// The super account: may list every account and open any of them read-only. Needs a password.
+    pub admin: bool,
+}
+
+/// A signed-in session: whose account, and for a read-only view by the super account, who is looking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionInfo {
+    pub account: i64,
+    pub viewer: Option<i64>,
 }
 
 /// What the app may see about its own account.
@@ -30,6 +41,9 @@ pub struct AccountInfo {
     pub name: Option<String>,
     pub has_password: bool,
     pub google: bool,
+    pub admin: bool,
+    /// This session only reads: the super account is viewing the account.
+    pub read_only: bool,
 }
 
 impl From<&Account> for AccountInfo {
@@ -40,6 +54,8 @@ impl From<&Account> for AccountInfo {
             name: a.name.clone(),
             has_password: a.password_hash.is_some(),
             google: a.google_sub.is_some(),
+            admin: a.admin,
+            read_only: false,
         }
     }
 }
@@ -66,7 +82,7 @@ pub fn hash_token(token: &str) -> String {
 }
 
 const ACCOUNT_COLS: &str =
-    "id, email, name, password_hash, google_sub, matrix_user_id, matrix_created_at";
+    "id, email, name, password_hash, google_sub, matrix_user_id, matrix_created_at, admin";
 
 fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     Ok(Account {
@@ -77,6 +93,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         google_sub: r.get(4)?,
         matrix_user_id: r.get(5)?,
         matrix_created_at: r.get(6)?,
+        admin: r.get(7)?,
     })
 }
 
@@ -152,23 +169,64 @@ impl Db {
         Ok(token)
     }
 
-    /// The account a session token belongs to; extends sessions that are being used.
-    pub fn session_account(&self, token: &str) -> anyhow::Result<Option<i64>> {
+    /// A read-only session on `account` for the super account `viewer`; lasts 12 hours and is never extended.
+    pub fn create_view_session(&self, account: i64, viewer: i64) -> anyhow::Result<String> {
+        let token = random_token();
+        let now = now_ms();
+        self.lock().execute(
+            "INSERT INTO sessions (token_hash, account_id, created_at, expires_at, viewer_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (hash_token(&token), account, now, now + VIEW_MS, viewer),
+        )?;
+        Ok(token)
+    }
+
+    /// The session behind a token; extends the account's own sessions while they're used (views expire as made).
+    pub fn session(&self, token: &str) -> anyhow::Result<Option<SessionInfo>> {
         let h = hash_token(token);
         let conn = self.lock();
-        let row: Option<(i64, i64)> = conn
-            .query_row("SELECT account_id, expires_at FROM sessions WHERE token_hash = ?1", [&h], |r| Ok((r.get(0)?, r.get(1)?)))
+        let row: Option<(i64, i64, Option<i64>)> = conn
+            .query_row("SELECT account_id, expires_at, viewer_id FROM sessions WHERE token_hash = ?1", [&h], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?;
-        let Some((account, expires)) = row else { return Ok(None) };
+        let Some((account, expires, viewer)) = row else { return Ok(None) };
         let now = now_ms();
         if expires <= now {
             conn.execute("DELETE FROM sessions WHERE token_hash = ?1", [&h])?;
             return Ok(None);
         }
-        if expires - now < EXTEND_BELOW_DAYS * DAY_MS {
+        if viewer.is_none() && expires - now < EXTEND_BELOW_DAYS * DAY_MS {
             conn.execute("UPDATE sessions SET expires_at = ?2 WHERE token_hash = ?1", (&h, now + SESSION_DAYS * DAY_MS))?;
         }
-        Ok(Some(account))
+        Ok(Some(SessionInfo { account, viewer }))
+    }
+
+    /// The account a session token belongs to (see [`Db::session`]).
+    pub fn session_account(&self, token: &str) -> anyhow::Result<Option<i64>> {
+        Ok(self.session(token)?.map(|s| s.account))
+    }
+
+    /// Every account, oldest first (for the super account).
+    pub fn all_accounts(&self) -> anyhow::Result<Vec<Account>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!("SELECT {ACCOUNT_COLS} FROM accounts ORDER BY id"))?;
+        let rows = stmt.query_map([], row_to_account)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Makes `id` the super account (or not). Only an account with a password can be one.
+    pub fn set_admin(&self, id: i64, admin: bool) -> anyhow::Result<()> {
+        let a = self.get_account(id)?.ok_or_else(|| anyhow::anyhow!("no account {id}"))?;
+        if admin && a.password_hash.is_none() {
+            anyhow::bail!("{} has no password: the super account signs in with a password", a.email.as_deref().unwrap_or("this account"));
+        }
+        self.lock().execute("UPDATE accounts SET admin = ?2 WHERE id = ?1", (id, admin))?;
+        Ok(())
+    }
+
+    pub fn set_password(&self, id: i64, password_hash: &str) -> anyhow::Result<()> {
+        self.lock().execute("UPDATE accounts SET password_hash = ?2 WHERE id = ?1", (id, password_hash))?;
+        Ok(())
     }
 
     pub fn delete_session(&self, token: &str) -> anyhow::Result<()> {
@@ -242,6 +300,43 @@ mod tests {
         assert_eq!(db.session_account(&t).unwrap(), Some(a.id));
         let exp: i64 = db.lock().query_row("SELECT expires_at FROM sessions", [], |r| r.get(0)).unwrap();
         assert!(exp > now_ms() + 80 * DAY_MS);
+    }
+
+    #[test]
+    fn only_password_accounts_can_be_admins() {
+        let db = Db::open_memory().unwrap();
+        let p = db.create_account(Some("p@x.io"), Some("h"), None, None).unwrap();
+        let g = db.create_account(Some("g@x.io"), None, Some("google-1"), None).unwrap();
+        assert!(!p.admin);
+        db.set_admin(p.id, true).unwrap();
+        assert!(db.get_account(p.id).unwrap().unwrap().admin);
+        assert!(db.set_admin(g.id, true).is_err(), "a Google-only account can't be the super account");
+        assert!(!db.get_account(g.id).unwrap().unwrap().admin);
+        assert!(db.set_admin(999, true).is_err(), "unknown account");
+        db.set_admin(p.id, false).unwrap();
+        assert!(!db.get_account(p.id).unwrap().unwrap().admin);
+        let all: Vec<i64> = db.all_accounts().unwrap().iter().map(|a| a.id).collect();
+        assert_eq!(all, [p.id, g.id]);
+    }
+
+    #[test]
+    fn view_sessions_last_12_hours_and_are_not_extended() {
+        let db = Db::open_memory().unwrap();
+        let boss = db.create_account(Some("boss@x.io"), Some("h"), None, None).unwrap();
+        let u = db.create_account(Some("u@x.io"), Some("h"), None, None).unwrap();
+        let own = db.create_session(u.id).unwrap();
+        let view = db.create_view_session(u.id, boss.id).unwrap();
+        assert_eq!(db.session(&own).unwrap(), Some(SessionInfo { account: u.id, viewer: None }));
+        assert_eq!(db.session(&view).unwrap(), Some(SessionInfo { account: u.id, viewer: Some(boss.id) }));
+        assert_eq!(db.session_account(&view).unwrap(), Some(u.id));
+        let exp = |t: &str| -> i64 {
+            db.lock().query_row("SELECT expires_at FROM sessions WHERE token_hash = ?1", [hash_token(t)], |r| r.get(0)).unwrap()
+        };
+        assert!(exp(&view) <= now_ms() + 12 * 3_600_000 && exp(&view) > now_ms() + 11 * 3_600_000);
+        let soon = now_ms() + 3_600_000;
+        db.lock().execute("UPDATE sessions SET expires_at = ?1 WHERE token_hash = ?2", (soon, hash_token(&view))).unwrap();
+        db.session(&view).unwrap();
+        assert_eq!(exp(&view), soon, "using a view doesn't keep it open longer");
     }
 
     #[test]

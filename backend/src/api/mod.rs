@@ -35,6 +35,8 @@ pub struct AppState {
 pub struct Session {
     pub store: Store,
     pub token: String,
+    /// The super account viewing this account read-only, if that's what this session is.
+    pub viewer: Option<i64>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -49,6 +51,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chats", get(list_chats))
         .route("/v1/rules", get(list_rules).put(put_rule).delete(delete_rule))
         .route("/v1/settings", get(get_settings).put(put_settings))
+        .route("/v1/admin/accounts", get(auth::admin_accounts))
+        .route("/v1/admin/accounts/{id}/view", post(auth::admin_view))
         .merge(crate::networks::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_session));
     let ingest = Router::new()
@@ -103,9 +107,14 @@ fn bearer(req: &Request) -> Option<String> {
 
 async fn require_session(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
     let Some(token) = bearer(&req) else { return StatusCode::UNAUTHORIZED.into_response() };
-    match s.db.session_account(&token) {
-        Ok(Some(account)) => {
-            req.extensions_mut().insert(Session { store: s.db.account(account), token });
+    match s.db.session(&token) {
+        Ok(Some(session)) => {
+            // A view by the super account only reads: anything but GET is refused, except closing the view.
+            if session.viewer.is_some() && req.method() != axum::http::Method::GET && req.uri().path() != "/v1/auth/logout" {
+                return ApiError::new(StatusCode::FORBIDDEN, "Read-only: you are viewing this account as the super account")
+                    .into_response();
+            }
+            req.extensions_mut().insert(Session { store: s.db.account(session.account), token, viewer: session.viewer });
             next.run(req).await
         }
         Ok(None) => StatusCode::UNAUTHORIZED.into_response(),

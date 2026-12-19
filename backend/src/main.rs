@@ -18,6 +18,10 @@ const USAGE: &str = "usage:
   sieve config import <sieve.toml>    replace all settings with the file's
   sieve config set <key> <value>      change one setting, e.g. `ai.model claude-haiku-5-5`, `auth.registration false`
   sieve config unset <key>            put one setting back to its default
+  sieve admin add <email>             make the super account (reads a password from stdin; creates the account if
+                                      there is none, else sets the password only if one is given)
+  sieve admin remove <email>          no longer the super account (the account stays)
+  sieve admin list                    the super accounts
 The database is $SIEVE_DB (default ./sieve.db). Secrets come from the environment only.";
 
 fn main() -> anyhow::Result<()> {
@@ -26,6 +30,7 @@ fn main() -> anyhow::Result<()> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["config", rest @ ..] => config_command(&Db::open(&db_path)?, rest),
+        ["admin", rest @ ..] => admin_command(&Db::open(&db_path)?, rest),
         ["serve"] | [] => serve(&db_path, None),
         ["serve", file] | [file] if file.ends_with(".toml") => serve(&db_path, Some(file)),
         _ => {
@@ -50,6 +55,51 @@ fn config_command(db: &Db, args: &[&str]) -> anyhow::Result<()> {
         ["unset", key] => {
             current()?.without_setting(key)?.save_to(db)?;
             eprintln!("{key} reset to its default; restart sieve to apply");
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+    Ok(())
+}
+
+/// The super account: an account with a password that can list every account and open any of them read-only.
+fn admin_command(db: &Db, args: &[&str]) -> anyhow::Result<()> {
+    use sieve::auth::{check_password, hash_password, normalize_email};
+    match args {
+        ["add", email] => {
+            let email = normalize_email(email).ok_or_else(|| anyhow::anyhow!("not an email address: {email}"))?;
+            let mut password = String::new();
+            std::io::stdin().read_line(&mut password)?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            let hash = |p: &str| -> anyhow::Result<String> {
+                check_password(p).map_err(|m| anyhow::anyhow!(m))?;
+                hash_password(p)
+            };
+            let account = match db.account_by_email(&email)? {
+                Some(a) => {
+                    if !password.is_empty() {
+                        db.set_password(a.id, &hash(password)?)?;
+                    }
+                    a
+                }
+                None if password.is_empty() => anyhow::bail!("{email} has no account yet: give its password on stdin"),
+                None => db.create_account(Some(&email), Some(&hash(password)?), None, Some("Admin")).map_err(anyhow::Error::from)?,
+            };
+            db.set_admin(account.id, true)?;
+            eprintln!("{email} is a super account: sign in with its password to see every account");
+        }
+        ["remove", email] => {
+            let email = normalize_email(email).unwrap_or_default();
+            let a = db.account_by_email(&email)?.ok_or_else(|| anyhow::anyhow!("no account {email}"))?;
+            db.set_admin(a.id, false)?;
+            eprintln!("{email} is no longer a super account");
+        }
+        ["list"] => {
+            for a in db.all_accounts()?.iter().filter(|a| a.admin) {
+                println!("{}", a.email.as_deref().unwrap_or("(no email)"));
+            }
         }
         _ => {
             eprintln!("{USAGE}");

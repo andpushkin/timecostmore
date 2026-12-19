@@ -91,7 +91,25 @@ class _SieveAppState extends State<SieveApp> {
     });
   }
 
+  /// Super account opens another account read-only; its own session is kept to come back to.
+  Future<void> _view(AuthSession view) async {
+    final own = _config;
+    if (own == null || !own.signedIn) return;
+    final ownToken = own.viewing ? own.ownToken : own.token;
+    if (own.viewing) await _controller?.signOut(); // close the previous view first
+    await _save(ServerConfig(url: own.url, token: view.token, ownToken: ownToken));
+  }
+
+  /// Leave the read-only view: end it on the server and return to the super account.
+  Future<void> _backToOwn() async {
+    final c = _config;
+    if (c == null || !c.viewing) return;
+    await _controller?.signOut(); // a view left open expires on its own after 12 hours
+    await _save(ServerConfig(url: c.url, token: c.ownToken));
+  }
+
   Future<void> _signOut() async {
+    if (_config?.viewing ?? false) return _backToOwn();
     if (_demo != null) {
       setState(() => _connect(null)); // leaving the demo keeps any saved real server config untouched
       _config = await widget.store.load();
@@ -130,7 +148,13 @@ class _SieveAppState extends State<SieveApp> {
                   initialError: _signInError,
                   onDemo: _startDemo,
                 )
-              : HomeScreen(controller: _controller!, onSignOut: _signOut, demo: _demo != null),
+              : HomeScreen(
+                  controller: _controller!,
+                  onSignOut: _signOut,
+                  demo: _demo != null,
+                  onViewAccount: _view,
+                  onBackToOwn: _backToOwn,
+                ),
     );
   }
 }

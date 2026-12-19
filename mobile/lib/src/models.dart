@@ -166,7 +166,15 @@ class Chat {
 }
 
 class Account {
-  const Account({required this.id, this.email, this.name, required this.hasPassword, required this.google});
+  const Account({
+    required this.id,
+    this.email,
+    this.name,
+    required this.hasPassword,
+    required this.google,
+    this.admin = false,
+    this.readOnly = false,
+  });
 
   final int id;
   final String? email;
@@ -174,12 +182,20 @@ class Account {
   final bool hasPassword;
   final bool google;
 
+  /// The super account: may list every account and open any of them read-only.
+  final bool admin;
+
+  /// This session is the super account looking at someone else's account; changes are refused.
+  final bool readOnly;
+
   factory Account.fromJson(Map<String, dynamic> j) => Account(
         id: j['id'] as int,
         email: j['email'] as String?,
         name: j['name'] as String?,
         hasPassword: j['has_password'] as bool? ?? false,
         google: j['google'] as bool? ?? false,
+        admin: j['admin'] as bool? ?? false,
+        readOnly: j['read_only'] as bool? ?? false,
       );
 }
 

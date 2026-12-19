@@ -220,6 +220,15 @@ In Google Cloud Console, create an OAuth client of type **Web application** with
 password account can't sign in with Google (so nobody can take over an account by registering its address with
 Google first); there's no email verification for password accounts, so set `registration = false` once everyone is in.
 
+### Super account
+
+A super account signs in with email and password and can list every account and open any of them **read-only**
+(Settings → All accounts; a banner says whose account you are looking at, with "Back to my account"). Such a view
+session refuses every change, lasts 12 hours at most and is logged. Only an account with a password can be one.
+Make it on the server: `sieve admin add <email>` reads the password from stdin (for an existing account, an empty line
+keeps its password); `sieve admin remove <email>` and `sieve admin list` undo and show. On the andpushkin.com server, in
+`~/timecostmore`: `sh super-account.sh <email>` asks for the password without echoing it.
+
 ## API (for the mobile app)
 
 `/v1/*` endpoints need `Authorization: Bearer <session token>` from sign-in, except the sign-in endpoints themselves
@@ -233,6 +242,8 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `GET /v1/auth/google/start?client=web\|app` | redirects to Google; comes back with a one-time code |
 | `POST /v1/auth/exchange` | `{"code"}` → `{"token","account"}` |
 | `POST /v1/auth/logout`, `GET /v1/me` | end this session; who am I |
+| `GET /v1/admin/accounts` | super account only: every account |
+| `POST /v1/admin/accounts/{id}/view` | super account only: `{"token","account"}`, a 12-hour read-only session in that account |
 | `POST /v1/ingest-token` | new forwarder token (the old one stops working) |
 | `GET /v1/messages?view=inbox\|hidden&before=<id>&limit=50` | newest first; page with `before` = last id |
 | `POST /v1/messages/{id}/show` | move a hidden message to the inbox (overrides the AI) |

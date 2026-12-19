@@ -144,6 +144,14 @@ class SieveApi {
 
   Future<Account> me() async => Account.fromJson(_obj(await _send('GET', '/v1/me')));
 
+  /// Super account only: every account on the server.
+  Future<List<Account>> adminAccounts() async =>
+      _list(await _send('GET', '/v1/admin/accounts')).map(Account.fromJson).toList();
+
+  /// Super account only: a read-only session in another account.
+  Future<AuthSession> viewAccount(int id) async =>
+      AuthSession.fromJson(_obj(await _send('POST', '/v1/admin/accounts/$id/view')));
+
   /// Creates a new forwarder token for POST /v1/ingest (replacing the old one); shown once.
   Future<String> rotateIngestToken() async => _obj(await _send('POST', '/v1/ingest-token'))['token'] as String;
 

@@ -4,7 +4,7 @@ use super::{ApiError, ApiResult, AppState, Session};
 use crate::accounts::{AccountInfo, CreateError};
 use crate::auth::{ClientKind, GoogleIdentity, check_password, dummy_hash, hash_password, normalize_email, verify_password};
 use crate::model::now_ms;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -83,7 +83,31 @@ pub async fn logout(State(s): State<AppState>, Extension(me): Extension<Session>
 
 pub async fn me(State(s): State<AppState>, Extension(me): Extension<Session>) -> ApiResult<Json<AccountInfo>> {
     let a = s.db.get_account(me.store.account_id())?.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "account gone"))?;
-    Ok(Json(AccountInfo::from(&a)))
+    Ok(Json(AccountInfo { read_only: me.viewer.is_some(), ..AccountInfo::from(&a) }))
+}
+
+/// The super account, signed in as itself (not a view), with a password; checked on every request so that
+/// removing admin takes effect at once.
+fn super_account(s: &AppState, me: &Session) -> ApiResult<crate::accounts::Account> {
+    let a = s.db.get_account(me.store.account_id())?;
+    match a {
+        Some(a) if me.viewer.is_none() && a.admin && a.password_hash.is_some() => Ok(a),
+        _ => Err(ApiError::new(StatusCode::FORBIDDEN, "Only the super account can do this")),
+    }
+}
+
+pub async fn admin_accounts(State(s): State<AppState>, Extension(me): Extension<Session>) -> ApiResult<Json<Vec<AccountInfo>>> {
+    super_account(&s, &me)?;
+    Ok(Json(s.db.all_accounts()?.iter().map(AccountInfo::from).collect()))
+}
+
+/// A read-only session on another account, for the super account.
+pub async fn admin_view(State(s): State<AppState>, Extension(me): Extension<Session>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let admin = super_account(&s, &me)?;
+    let a = s.db.get_account(id)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "No such account"))?;
+    let token = s.db.create_view_session(a.id, admin.id)?;
+    tracing::warn!(admin = admin.id, account = a.id, "super account opened an account read-only");
+    Ok(Json(json!({"token": token, "account": AccountInfo { read_only: true, ..AccountInfo::from(&a) }})))
 }
 
 pub async fn rotate_ingest_token(State(s): State<AppState>, Extension(me): Extension<Session>) -> ApiResult<Json<Value>> {

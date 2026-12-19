@@ -40,6 +40,10 @@ class FakeBackend {
   ];
   bool loggedOut = false;
 
+  /// /v1/me says this session is the super account, or a read-only view of another account.
+  bool admin = false;
+  bool readOnly = false;
+
   /// The verifier the app presented when exchanging a Google sign-in code.
   String? exchangeVerifier;
 
@@ -78,7 +82,17 @@ class FakeBackend {
             loggedOut = true;
             return http.StreamedResponse(const Stream.empty(), 204);
           case 'GET /v1/me':
-            return _json(200, _account('ann@x.io'));
+            return _json(200, {..._account('ann@x.io'), 'admin': admin, 'read_only': readOnly});
+          case 'GET /v1/admin/accounts':
+            return _json(200, [
+              {..._account('ann@x.io'), 'admin': true},
+              {'id': 2, 'email': 'u@x.io', 'name': 'U', 'has_password': false, 'google': true, 'admin': false},
+            ]);
+          case 'POST /v1/admin/accounts/2/view':
+            return _json(200, {
+              'token': 'view-2',
+              'account': {'id': 2, 'email': 'u@x.io', 'name': 'U', 'has_password': false, 'google': true, 'read_only': true},
+            });
           case 'POST /v1/ingest-token':
             return _json(200, {'token': 'fwd-123'});
           case 'GET /v1/chats':

@@ -20,7 +20,7 @@ pub struct Store {
     account: i64,
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -33,11 +33,15 @@ CREATE TABLE IF NOT EXISTS accounts (
     -- No Matrix password or access token is stored: the password is derived from SIEVE_SECRET_KEY,
     -- the access token lives in memory only.
     matrix_user_id TEXT,
-    matrix_created_at INTEGER
+    matrix_created_at INTEGER,
+    -- The super account (schema v3).
+    admin INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL,
-    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    -- Set when the super account opened this account read-only (schema v3).
+    viewer_id INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account_id);
 CREATE TABLE IF NOT EXISTS ingest_tokens (
@@ -168,6 +172,18 @@ fn touch_chat(conn: &Connection, account: i64, network: &str, chat_id: &str, nam
     Ok(())
 }
 
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> anyhow::Result<()> {
+    let exists: bool = conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
+        [column],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         Self::init(Connection::open(path)?)
@@ -191,6 +207,9 @@ impl Db {
             anyhow::bail!("database schema v{version} is newer than this sieve (v{SCHEMA_VERSION})");
         }
         conn.execute_batch(SCHEMA)?;
+        // v2 -> v3: columns that CREATE TABLE IF NOT EXISTS doesn't add to existing tables.
+        add_column(&conn, "accounts", "admin", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&conn, "sessions", "viewer_id", "INTEGER")?;
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
@@ -462,6 +481,32 @@ pub(crate) fn msg(network: &str, ext: &str, chat: &str, sender: &str, text: &str
 
 #[cfg(test)]
 mod tests {
+
+    /// A database from before the super account (schema v2) gets the new columns; nobody becomes an admin.
+    #[test]
+    fn a_v2_database_gains_admin_and_viewer_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE COLLATE NOCASE,
+                 password_hash TEXT, google_sub TEXT UNIQUE, name TEXT, created_at INTEGER NOT NULL,
+                 matrix_user_id TEXT, matrix_created_at INTEGER);
+             CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+             INSERT INTO accounts (email, password_hash, created_at) VALUES ('old@x.io', 'h', 1);
+             INSERT INTO sessions VALUES ('t', 1, 1, 9999999999999);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let a = db.account_by_email("old@x.io").unwrap().unwrap();
+        assert!(!a.admin);
+        let viewer: Option<i64> = db.lock().query_row("SELECT viewer_id FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(viewer, None);
+        let v: i64 = db.lock().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        db.set_admin(a.id, true).unwrap();
+    }
+
     use super::*;
 
     fn rule(scope: Scope, key: &str, policy: Policy) -> Rule {
