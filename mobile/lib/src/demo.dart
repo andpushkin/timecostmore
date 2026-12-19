@@ -90,6 +90,7 @@ class DemoBackend {
   Map<String, dynamic> _settings = {
     'default_policy': 'ai',
     'ai_instructions': 'Show anything that needs my reply or action today. Hide ads and group chatter.',
+    'ai_context': 3,
   };
   final _timers = <Timer>[];
 

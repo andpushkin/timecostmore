@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_account_verdict_id ON messages (account_id, verdict, id DESC);
 CREATE INDEX IF NOT EXISTS messages_verdict_received ON messages (verdict, received_at);
+CREATE INDEX IF NOT EXISTS messages_chat ON messages (account_id, network, chat_id, id DESC);
 CREATE TABLE IF NOT EXISTS senders (
     account_id INTEGER NOT NULL, network TEXT NOT NULL, sender_id TEXT NOT NULL,
     display_name TEXT, last_seen INTEGER NOT NULL,
@@ -351,6 +352,18 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The latest `limit` stored messages of one chat, oldest first (shown and hidden alike).
+    pub fn recent_in_chat(&self, network: &str, chat_id: &str, limit: u8) -> anyhow::Result<Vec<IncomingMessage>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLS} FROM messages WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3 ORDER BY id DESC LIMIT ?4"
+        ))?;
+        let rows = stmt.query_map((self.account, network, chat_id, limit), row_to_message)?;
+        let mut out = rows.map(|r| r.map(|s| s.msg)).collect::<Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
     pub fn list_senders(&self) -> anyhow::Result<Vec<Sender>> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
@@ -560,6 +573,20 @@ mod tests {
     }
 
     #[test]
+    fn recent_messages_of_one_chat_oldest_first() {
+        let s = Store::open_memory().unwrap();
+        let shown = || Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        for (ext, chat, text) in [("1", "c", "one"), ("2", "other", "elsewhere"), ("3", "c", "two"), ("4", "c", "three")] {
+            s.commit(&msg("whatsapp", ext, chat, "a", text), shown()).unwrap();
+        }
+        let texts = |n| s.recent_in_chat("whatsapp", "c", n).unwrap().into_iter().map(|m| m.text).collect::<Vec<_>>();
+        assert_eq!(texts(2), ["two", "three"]);
+        assert_eq!(texts(10), ["one", "two", "three"]);
+        assert!(texts(0).is_empty());
+        assert!(s.recent_in_chat("telegram", "c", 5).unwrap().is_empty(), "network is part of the chat");
+    }
+
+    #[test]
     fn contact_prompts_roundtrip() {
         let s = Store::open_memory().unwrap();
         s.set_prompt(Scope::Sender, "whatsapp", "mom", "  Always show, she rarely writes  ").unwrap();
@@ -620,8 +647,8 @@ mod tests {
     #[test]
     fn settings_default_is_ai() {
         let s = Store::open_memory().unwrap();
-        assert_eq!(s.settings().unwrap(), Settings { default_policy: Policy::Ai, ai_instructions: String::new() });
-        let new = Settings { default_policy: Policy::Allow, ai_instructions: "only urgent".into() };
+        assert_eq!(s.settings().unwrap(), Settings { default_policy: Policy::Ai, ai_instructions: String::new(), ai_context: 3 });
+        let new = Settings { default_policy: Policy::Allow, ai_instructions: "only urgent".into(), ai_context: 0 };
         s.put_settings(&new).unwrap();
         assert_eq!(s.settings().unwrap(), new);
     }
@@ -696,7 +723,7 @@ mod tests {
         assert!(b.list_rules().unwrap().is_empty());
         assert_eq!(b.rule_policy(Scope::Sender, "whatsapp", "alice").unwrap(), None);
         assert!(!b.delete_rule(Scope::Sender, "whatsapp", "alice").unwrap());
-        a.put_settings(&Settings { default_policy: Policy::Block, ai_instructions: "x".into() }).unwrap();
+        a.put_settings(&Settings { default_policy: Policy::Block, ai_instructions: "x".into(), ..Settings::default() }).unwrap();
         assert_eq!(b.settings().unwrap(), Settings::default());
         a.kv_set("k", "a").unwrap();
         assert_eq!(b.kv_get("k").unwrap(), None);

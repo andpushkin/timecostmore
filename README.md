@@ -128,7 +128,10 @@ address, email and password (or **Create an account**), **Continue with Google**
   the account's instructions (Settings), then the chat's prompt, then the person's (most specific last).
 - **Accounts**: connect WhatsApp (QR code or pairing code) and Telegram (phone number, code, 2FA password, or QR) and
   disconnect them. A new account opens here.
-- **Settings**: default policy, AI instructions, forwarder token, sign out.
+- **Settings**: default policy, AI instructions, how many earlier messages the AI sees, forwarder token, sign out.
+  With a new message the AI also gets the latest messages of the same chat (default 3, up to 10, or none), oldest
+  first and each cut to 500 characters, so a short reply like "OK, 7 works" is read in context. They are marked as
+  untrusted text, like the message itself.
 
 The server address is built in and never shown or editable: `flutter build … --dart-define=SIEVE_SERVER=https://…`
 (default `https://timecostmorebackend.andpushkin.com`). The Google button appears only when the server offers Google
@@ -265,7 +268,7 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `GET /v1/stream` | Server-Sent Events: `event: message`, data = message JSON (shown ones only) |
 | `GET /v1/senders`, `GET /v1/chats` | everyone and every chat seen, so you can assign policies |
 | `GET/PUT/DELETE /v1/rules` | `{"scope":"sender"\|"chat","network":"whatsapp","key":"<sender_id or chat_id>","policy":"allow"\|"ai"\|"block"}` |
-| `GET/PUT /v1/settings` | `{"default_policy":"ai","ai_instructions":"Only show things that need my action today"}` |
+| `GET/PUT /v1/settings` | `{"default_policy":"ai","ai_instructions":"Only show things that need my action today","ai_context":3}`; `ai_context` (0–10, default 3) is how many earlier messages of the chat the AI sees |
 | `GET /v1/networks` | bridges with `available` and this account's connected `logins` |
 | `GET /v1/networks/{net}/flows` | ways to connect (e.g. `qr`, `phone`) |
 | `POST /v1/networks/{net}/login/start/{flow}` | first step (mautrix provisioning v3 step JSON + `login_id`) |

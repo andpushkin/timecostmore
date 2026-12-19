@@ -263,6 +263,9 @@ async fn get_settings(Extension(me): Extension<Session>) -> ApiResult<Json<Setti
 }
 
 async fn put_settings(Extension(me): Extension<Session>, Json(new): Json<Settings>) -> ApiResult<StatusCode> {
+    if new.ai_context > crate::model::MAX_AI_CONTEXT {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("ai_context is at most {}", crate::model::MAX_AI_CONTEXT)));
+    }
     me.store.put_settings(&new)?;
     Ok(StatusCode::NO_CONTENT)
 }

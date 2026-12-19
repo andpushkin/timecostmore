@@ -93,7 +93,7 @@ pub async fn user(t: &TestApp, email: &str, default: Policy) -> User {
     let (s, v) = call(&t.app, req("POST", "/v1/ingest-token", Some(&token), None)).await;
     assert_eq!(s, StatusCode::OK);
     let id = me["id"].as_i64().unwrap();
-    t.db.account(id).put_settings(&Settings { default_policy: default, ai_instructions: String::new() }).unwrap();
+    t.db.account(id).put_settings(&Settings { default_policy: default, ..Settings::default() }).unwrap();
     User { id, token, ingest: v["token"].as_str().unwrap().to_owned() }
 }
 

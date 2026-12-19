@@ -76,10 +76,14 @@ impl Pipeline {
             settings.default_policy,
         );
 
+        let context = match policy {
+            Policy::Ai => store.recent_in_chat(&m.network, &m.chat_id, settings.ai_context)?,
+            _ => Vec::new(),
+        };
         let commit = match policy {
             Policy::Block => Commit::Blocked,
             Policy::Allow => Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::None, ai_reason: None },
-            Policy::Ai => match self.classifier.classify(&m, &self.instructions(store, &m, &settings)?).await {
+            Policy::Ai => match self.classifier.classify(&m, &self.instructions(store, &m, &settings)?, &context).await {
                 Ok(d) => Commit::Message {
                     verdict: if d.show { Verdict::Shown } else { Verdict::Hidden },
                     policy,
@@ -113,7 +117,7 @@ mod tests {
 
     fn setup(default: Policy, result: Result<Decision, ClassifyError>) -> (Store, Arc<Fixed>, Pipeline) {
         let store = Store::open_memory().unwrap();
-        store.put_settings(&Settings { default_policy: default, ai_instructions: "only urgent".into() }).unwrap();
+        store.put_settings(&Settings { default_policy: default, ai_instructions: "only urgent".into(), ..Settings::default() }).unwrap();
         let fixed = Arc::new(Fixed::new(result));
         let p = Pipeline::new(fixed.clone());
         (store, fixed, p)
@@ -192,6 +196,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_ai_sees_the_chats_latest_messages() {
+        let (store, ai, p) = setup(Policy::Ai, Ok(Decision { show: true, reason: "ok".into() }));
+        for (ext, chat, text) in [("1", "c", "one"), ("2", "c", "two"), ("3", "other", "elsewhere"), ("4", "c", "three"), ("5", "c", "four")] {
+            p.process(&store, msg("whatsapp", ext, chat, "mom", text)).await.unwrap();
+        }
+        p.process(&store, msg("whatsapp", "6", "c", "mom", "now")).await.unwrap();
+        assert_eq!(ai.context(), ["two", "three", "four"], "the default is the 3 latest, oldest first");
+
+        store.put_settings(&Settings { ai_context: 0, ..store.settings().unwrap() }).unwrap();
+        p.process(&store, msg("whatsapp", "7", "c", "mom", "again")).await.unwrap();
+        assert!(ai.context().is_empty(), "0 sends the message alone");
+    }
+
+    #[tokio::test]
     async fn ai_error_fails_open() {
         let (store, _, p) = setup(Policy::Ai, Err(ClassifyError::Http("timeout".into())));
         let mut rx = p.subscribe();
@@ -215,7 +233,7 @@ mod tests {
     /// Classifier that sleeps, to simulate a slow API or a crash mid-call.
     struct Slow(std::time::Duration);
     impl crate::classifier::Classifier for Slow {
-        fn classify<'a>(&'a self, _: &'a IncomingMessage, _: &'a str) -> futures::future::BoxFuture<'a, Result<Decision, ClassifyError>> {
+        fn classify<'a>(&'a self, _: &'a IncomingMessage, _: &'a str, _: &'a [IncomingMessage]) -> futures::future::BoxFuture<'a, Result<Decision, ClassifyError>> {
             let d = self.0;
             Box::pin(async move {
                 tokio::time::sleep(d).await;
@@ -287,8 +305,8 @@ mod tests {
     async fn live_events_carry_account() {
         let db = crate::store::Db::open_memory().unwrap();
         let (a, b) = (db.account(7), db.account(8));
-        b.put_settings(&Settings { default_policy: Policy::Allow, ai_instructions: String::new() }).unwrap();
-        a.put_settings(&Settings { default_policy: Policy::Allow, ai_instructions: String::new() }).unwrap();
+        b.put_settings(&Settings { default_policy: Policy::Allow, ..Settings::default() }).unwrap();
+        a.put_settings(&Settings { default_policy: Policy::Allow, ..Settings::default() }).unwrap();
         let p = Pipeline::new(Arc::new(Fixed::new(hide())));
         let mut rx = p.subscribe();
         p.process(&b, msg("whatsapp", "e1", "c", "x", "hi")).await.unwrap();

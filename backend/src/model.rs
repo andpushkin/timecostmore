@@ -142,11 +142,20 @@ pub struct Settings {
     pub default_policy: Policy,
     /// Free-text instructions for the AI filter, written by the owner.
     pub ai_instructions: String,
+    /// How many earlier messages of the chat the AI sees with a new one (0 = none).
+    #[serde(default = "default_ai_context")]
+    pub ai_context: u8,
+}
+
+pub const MAX_AI_CONTEXT: u8 = 10;
+
+fn default_ai_context() -> u8 {
+    3
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { default_policy: Policy::Ai, ai_instructions: String::new() }
+        Self { default_policy: Policy::Ai, ai_instructions: String::new(), ai_context: default_ai_context() }
     }
 }
 

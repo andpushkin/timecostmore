@@ -98,9 +98,15 @@ async fn settings_roundtrip() {
     let app = t.app.clone();
     let (_, v) = call(&app, req("GET", "/v1/settings", Some(&u.token), None)).await;
     assert_eq!(v["default_policy"], "ai");
-    let new = json!({"default_policy": "allow", "ai_instructions": "only work stuff"});
+    assert_eq!(v["ai_context"], 3);
+    let new = json!({"default_policy": "allow", "ai_instructions": "only work stuff", "ai_context": 5});
     assert_eq!(call(&app, req("PUT", "/v1/settings", Some(&u.token), Some(new.clone()))).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call(&app, req("GET", "/v1/settings", Some(&u.token), None)).await.1, new);
+    let old_app = json!({"default_policy": "allow", "ai_instructions": ""});
+    assert_eq!(call(&app, req("PUT", "/v1/settings", Some(&u.token), Some(old_app))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, req("GET", "/v1/settings", Some(&u.token), None)).await.1["ai_context"], 3, "an older app gets the default");
+    let too_many = json!({"default_policy": "allow", "ai_instructions": "", "ai_context": 11});
+    assert_eq!(call(&app, req("PUT", "/v1/settings", Some(&u.token), Some(too_many))).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -217,7 +223,7 @@ async fn accounts_cannot_see_each_other() {
     let resp = app.clone().oneshot(req("GET", "/v1/stream", Some(&b.token), None)).await.unwrap();
     let mut body = resp.into_body();
     call(&app, req("POST", "/v1/ingest", Some(&a.ingest), Some(incoming("e2", "boss", "for A only")))).await;
-    t.db.account(a.id).put_settings(&sieve::model::Settings { default_policy: Policy::Allow, ai_instructions: String::new() }).unwrap();
+    t.db.account(a.id).put_settings(&sieve::model::Settings { default_policy: Policy::Allow, ..Default::default() }).unwrap();
     call(&app, req("POST", "/v1/ingest", Some(&a.ingest), Some(incoming("e3", "boss", "for A only")))).await;
     call(&app, req("POST", "/v1/ingest", Some(&b.ingest), Some(incoming("e1", "pal", "for B")))).await;
     let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame()).await.unwrap().unwrap().unwrap();

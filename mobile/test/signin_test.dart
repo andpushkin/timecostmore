@@ -180,7 +180,7 @@ void main() {
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
     expect(find.text('ann@x.io'), findsOneWidget);
-    await tester.ensureVisible(find.byKey(HomeScreen.forwarderKey));
+    await tester.scrollUntilVisible(find.byKey(HomeScreen.forwarderKey), 200, scrollable: find.byType(Scrollable).last);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(HomeScreen.forwarderKey));
     await tester.pumpAndSettle();

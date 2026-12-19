@@ -20,6 +20,7 @@ class HomeScreen extends StatefulWidget {
   static const instructionsKey = Key('ai-instructions');
   static const forwarderKey = Key('forwarder-token');
   static const promptKey = Key('contact-prompt');
+  static const contextKey = Key('ai-context');
 
   final InboxController controller;
   final VoidCallback onSignOut;
@@ -418,6 +419,7 @@ class _SettingsTab extends StatefulWidget {
 class _SettingsTabState extends State<_SettingsTab> {
   late final _instructions = TextEditingController(text: widget.controller.settings?.aiInstructions ?? '');
   late Policy _default = widget.controller.settings?.defaultPolicy ?? Policy.ai;
+  late int _context = widget.controller.settings?.aiContext ?? 3;
 
   @override
   void dispose() {
@@ -507,11 +509,34 @@ class _SettingsTabState extends State<_SettingsTab> {
             hintText: 'e.g. Show anything that needs my reply or action today. Hide promotions and group chatter.',
           ),
         ),
+        const SizedBox(height: 24),
+        Text('Earlier messages the AI sees', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 4),
+        Text('The latest messages of the same chat help the AI understand a short reply like "OK, 7 works".',
+            style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<int>(
+          key: HomeScreen.contextKey,
+          initialValue: _context,
+          decoration: const InputDecoration(border: OutlineInputBorder()),
+          items: [
+            for (final n in ({0, 1, 3, 5, 10, _context}.toList()..sort()))
+              DropdownMenuItem(
+                value: n,
+                child: Text(switch (n) {
+                  0 => 'None: only the new message',
+                  1 => 'Last message',
+                  _ => 'Last $n messages',
+                }),
+              ),
+          ],
+          onChanged: c.readOnly ? null : (n) => setState(() => _context = n ?? _context),
+        ),
         if (!c.readOnly) ...[
           const SizedBox(height: 16),
           FilledButton(
             onPressed: () async {
-              await c.saveSettings(Settings(defaultPolicy: _default, aiInstructions: _instructions.text.trim()));
+              await c.saveSettings(Settings(defaultPolicy: _default, aiInstructions: _instructions.text.trim(), aiContext: _context));
               if (context.mounted && c.error == null) {
                 ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved')));
               }

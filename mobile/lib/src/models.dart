@@ -150,17 +150,22 @@ class ContactPrompt {
 }
 
 class Settings {
-  const Settings({required this.defaultPolicy, required this.aiInstructions});
+  const Settings({required this.defaultPolicy, required this.aiInstructions, this.aiContext = 3});
 
   final Policy defaultPolicy;
   final String aiInstructions;
 
+  /// How many earlier messages of the chat the AI sees with a new one (0 = none).
+  final int aiContext;
+
   factory Settings.fromJson(Map<String, dynamic> j) => Settings(
         defaultPolicy: Policy.values.byName(j['default_policy'] as String),
         aiInstructions: j['ai_instructions'] as String,
+        aiContext: (j['ai_context'] as int?) ?? 3,
       );
 
-  Map<String, dynamic> toJson() => {'default_policy': defaultPolicy.name, 'ai_instructions': aiInstructions};
+  Map<String, dynamic> toJson() =>
+      {'default_policy': defaultPolicy.name, 'ai_instructions': aiInstructions, 'ai_context': aiContext};
 }
 
 /// A conversation (direct chat, group or channel) on a network.

@@ -76,7 +76,7 @@ void main() {
 
   test('saveSettings persists and updates state', () async {
     await c.saveSettings(const Settings(defaultPolicy: Policy.block, aiInstructions: 'x'));
-    expect(backend.settings, {'default_policy': 'block', 'ai_instructions': 'x'});
+    expect(backend.settings, {'default_policy': 'block', 'ai_instructions': 'x', 'ai_context': 3});
     expect(c.settings?.defaultPolicy, Policy.block);
   });
 }
