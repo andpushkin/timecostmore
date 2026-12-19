@@ -33,16 +33,20 @@ class _SieveAppState extends State<SieveApp> {
 
   Future<void> _start() async {
     var config = await widget.store.load();
+    // A session from another server (an older build, or before the address was built in) isn't valid here.
+    if (config != null && config.url != serverUrl()) {
+      await widget.store.clear();
+      config = null;
+    }
     // Web: Google sign-in comes back to this page with a one-time code (or an error) in the address.
     final pending = pendingAuthResult();
     if (pending != null) {
       if (pending.code != null) {
-        final url = defaultServerUrl() ?? config?.url;
-        final api = url == null ? null : SieveApi(url, '');
+        final url = serverUrl();
+        final api = SieveApi(url, '');
         try {
-          if (api == null) throw const SignInError('No server to finish signing in with');
           final session = await api.exchangeCode(pending.code!, pending.verifier);
-          config = ServerConfig(url: url!, token: session.token);
+          config = ServerConfig(url: url, token: session.token);
           await widget.store.save(config);
         } on ApiException catch (e) {
           _signInError = e.message;
@@ -51,7 +55,7 @@ class _SieveAppState extends State<SieveApp> {
         } catch (e) {
           _signInError = 'Could not reach the server ($e)';
         } finally {
-          api?.close();
+          api.close();
         }
       } else {
         _signInError = pending.error ?? 'Google sign-in failed';
@@ -116,13 +120,10 @@ class _SieveAppState extends State<SieveApp> {
       setState(() {});
       return;
     }
-    // End the session on the server, forget it here; keep the server URL for the next sign-in.
-    final previous = _config;
+    // End the session on the server and forget it here.
     await _controller?.signOut();
     await widget.store.clear();
-    setState(() {
-      _connect(previous == null ? null : ServerConfig(url: previous.url, token: ''));
-    });
+    setState(() => _connect(null));
   }
 
   @override
@@ -142,9 +143,8 @@ class _SieveAppState extends State<SieveApp> {
           ? const Scaffold(body: Center(child: CircularProgressIndicator()))
           : _controller == null
               ? SignInScreen(
+                  server: serverUrl(),
                   onSignedIn: _save,
-                  initialUrl: _config?.url,
-                  defaultUrl: defaultServerUrl(),
                   initialError: _signInError,
                   onDemo: _startDemo,
                 )

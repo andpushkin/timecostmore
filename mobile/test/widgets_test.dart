@@ -57,8 +57,19 @@ void main() {
     expect(find.byKey(HomeScreen.instructionsKey), findsOneWidget);
   });
 
-  test('outside a browser there is no page origin to suggest', () {
-    expect(defaultServerUrl(), isNull);
+  test('the phone apps use the backend built into them', () {
+    expect(serverUrl(), 'https://timecostmorebackend.andpushkin.com');
+  });
+
+  testWidgets('settings do not show the server address', (tester) async {
+    final c = InboxController(SieveApi('https://h.example', 't', client: FakeBackend().client));
+    await c.refresh();
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(controller: c, onSignOut: () {})));
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Sign out'), 200, scrollable: find.byType(Scrollable).last);
+    expect(find.text('Sign out'), findsOneWidget);
+    expect(find.textContaining('h.example'), findsNothing);
   });
 
   testWidgets('home shows a demo badge in demo mode', (tester) async {

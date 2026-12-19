@@ -443,12 +443,9 @@ class _SettingsTabState extends State<_SettingsTab> {
         ),
         ListTile(
           contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.dns),
-          title: const Text('Server'),
-          subtitle: Text(c.api.base.toString()),
-          trailing: account?.readOnly ?? false
-              ? TextButton(onPressed: widget.onBackToOwn, child: const Text('Back to my account'))
-              : TextButton(onPressed: widget.onSignOut, child: const Text('Sign out')),
+          leading: Icon(account?.readOnly ?? false ? Icons.arrow_back : Icons.logout),
+          title: Text(account?.readOnly ?? false ? 'Back to my account' : 'Sign out'),
+          onTap: account?.readOnly ?? false ? widget.onBackToOwn : widget.onSignOut,
         ),
       ],
     );

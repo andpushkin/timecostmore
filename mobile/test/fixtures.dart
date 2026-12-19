@@ -30,6 +30,7 @@ class FakeBackend {
   Map<String, dynamic> settings = {'default_policy': 'ai', 'ai_instructions': ''};
   String sseBody = '';
   int status = 200;
+  bool google = true;
   final chats = <Map<String, dynamic>>[
     {'network': 'whatsapp', 'chat_id': '!room:hs', 'name': 'Family', 'last_seen': 5, 'message_count': 3},
     {'network': 'telegram', 'chat_id': '!news:hs', 'name': null, 'last_seen': 4, 'message_count': 0},
@@ -63,7 +64,7 @@ class FakeBackend {
         final path = req.url.path;
         switch ('${req.method} $path') {
           case 'GET /v1/auth/providers':
-            return _json(200, {'password': true, 'registration': true, 'google': true});
+            return _json(200, {'password': true, 'registration': true, 'google': google});
           case 'POST /v1/auth/login':
             final b = jsonDecode(body) as Map<String, dynamic>;
             if (b['password'] != 'password-123') return _json(401, {'error': 'Wrong email or password'});

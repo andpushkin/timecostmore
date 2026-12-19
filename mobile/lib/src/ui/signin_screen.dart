@@ -6,20 +6,18 @@ import '../config_store.dart';
 import '../models.dart';
 import '../platform.dart' as platform;
 
-/// Server address + sign in (email/password or Google) or create an account.
+/// Sign in (email/password or Google) or create an account, on the built-in server ([server], never shown).
 class SignInScreen extends StatefulWidget {
   const SignInScreen({
     super.key,
+    required this.server,
     required this.onSignedIn,
     this.apiFor,
     this.googleSignIn,
-    this.initialUrl,
-    this.defaultUrl,
     this.initialError,
     this.onDemo,
   });
 
-  static const urlKey = Key('signin-url');
   static const emailKey = Key('signin-email');
   static const passwordKey = Key('signin-password');
   static const nameKey = Key('signin-name');
@@ -28,6 +26,9 @@ class SignInScreen extends StatefulWidget {
   static const googleKey = Key('signin-google');
   static const demoKey = Key('signin-demo');
 
+  /// The backend's address.
+  final String server;
+
   final void Function(ServerConfig) onSignedIn;
 
   /// Builds the (signed-out) client for a server URL; tests inject a fake backend here.
@@ -35,12 +36,6 @@ class SignInScreen extends StatefulWidget {
 
   /// Opens Google sign-in and returns the one-time code (null: cancelled, or the page navigated away on web).
   final Future<String?> Function(String startUrl)? googleSignIn;
-
-  /// The last server used (kept after signing out).
-  final String? initialUrl;
-
-  /// Suggested server when none was used before (web: the page's own address).
-  final String? defaultUrl;
 
   /// An error to show right away (e.g. Google sign-in that came back with an error).
   final String? initialError;
@@ -54,7 +49,6 @@ class SignInScreen extends StatefulWidget {
 
 class _SignInScreenState extends State<SignInScreen> {
   final _form = GlobalKey<FormState>();
-  late final _url = TextEditingController(text: widget.initialUrl ?? widget.defaultUrl ?? 'https://');
   final _email = TextEditingController();
   final _password = TextEditingController();
   final _name = TextEditingController();
@@ -63,16 +57,36 @@ class _SignInScreenState extends State<SignInScreen> {
   bool _obscure = true;
   late String? _error = widget.initialError;
 
+  /// Whether the server offers Google sign-in; null until it has answered (the button shows meanwhile).
+  bool? _google;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadProviders();
+  }
+
+  Future<void> _loadProviders() async {
+    final api = _api();
+    try {
+      final p = await api.providers();
+      if (mounted) setState(() => _google = p.google);
+    } catch (_) {
+      // Unreachable now: keep the button; pressing it reports the problem.
+    } finally {
+      api.close();
+    }
+  }
+
   @override
   void dispose() {
-    _url.dispose();
     _email.dispose();
     _password.dispose();
     _name.dispose();
     super.dispose();
   }
 
-  String get _server => _url.text.trim();
+  String get _server => widget.server;
 
   SieveApi _api() => (widget.apiFor ?? (url) => SieveApi(url, ''))(_server);
 
@@ -104,12 +118,7 @@ class _SignInScreenState extends State<SignInScreen> {
     _run((api) => _register ? api.register(email, password, name: _name.text.trim()) : api.login(email, password));
   }
 
-  void _google() {
-    final bad = SieveApi.validateBaseUrl(_server);
-    if (bad != null) {
-      setState(() => _error = bad);
-      return;
-    }
+  void _googleSignIn() {
     _run((api) async {
       final p = await api.providers();
       if (!p.google) throw const SignInError('Google sign-in is not enabled on this server');
@@ -135,15 +144,6 @@ class _SignInScreenState extends State<SignInScreen> {
               child: ListView(
                 padding: const EdgeInsets.all(24),
                 children: [
-                  TextFormField(
-                    key: SignInScreen.urlKey,
-                    controller: _url,
-                    keyboardType: TextInputType.url,
-                    autocorrect: false,
-                    decoration: const InputDecoration(labelText: 'Server', border: OutlineInputBorder()),
-                    validator: (v) => SieveApi.validateBaseUrl(v ?? ''),
-                  ),
-                  const SizedBox(height: 16),
                   if (_register) ...[
                     TextFormField(
                       key: SignInScreen.nameKey,
@@ -205,23 +205,24 @@ class _SignInScreenState extends State<SignInScreen> {
                     }),
                     child: Text(_register ? 'I already have an account' : 'Create an account'),
                   ),
-                  const SizedBox(height: 8),
-                  Row(children: [
-                    const Expanded(child: Divider()),
-                    Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text('or', style: theme.textTheme.bodySmall)),
-                    const Expanded(child: Divider()),
-                  ]),
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    key: SignInScreen.googleKey,
-                    onPressed: _busy ? null : _google,
-                    icon: const Icon(Icons.account_circle),
-                    label: const Text('Continue with Google'),
-                  ),
+                  if (_google != false) ...[
+                    const SizedBox(height: 8),
+                    Row(children: [
+                      const Expanded(child: Divider()),
+                      Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text('or', style: theme.textTheme.bodySmall)),
+                      const Expanded(child: Divider()),
+                    ]),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      key: SignInScreen.googleKey,
+                      onPressed: _busy ? null : _googleSignIn,
+                      icon: const Icon(Icons.account_circle),
+                      label: const Text('Continue with Google'),
+                    ),
+                  ],
                   if (_busy) const Padding(padding: EdgeInsets.only(top: 16), child: Center(child: CircularProgressIndicator())),
                   if (widget.onDemo != null) ...[
                     const SizedBox(height: 32),
-                    Text('No server yet?', textAlign: TextAlign.center, style: theme.textTheme.bodySmall),
                     TextButton(
                       key: SignInScreen.demoKey,
                       onPressed: widget.onDemo,

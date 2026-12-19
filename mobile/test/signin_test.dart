@@ -11,13 +11,13 @@ import 'package:sieve_inbox/src/ui/signin_screen.dart';
 import 'fixtures.dart';
 
 void main() {
-  Widget signIn(FakeBackend fake, {required void Function(ServerConfig) onSignedIn, Future<String?> Function(String)? google, String? defaultUrl}) =>
+  Widget signIn(FakeBackend fake, {required void Function(ServerConfig) onSignedIn, Future<String?> Function(String)? google}) =>
       MaterialApp(
         home: SignInScreen(
+          server: 'https://s.example',
           onSignedIn: onSignedIn,
           apiFor: (url) => SieveApi(url, '', client: fake.client),
           googleSignIn: google,
-          defaultUrl: defaultUrl,
           onDemo: () {},
         ),
       );
@@ -28,7 +28,6 @@ void main() {
     final fake = FakeBackend();
     ServerConfig? done;
     await tester.pumpWidget(signIn(fake, onSignedIn: (c) => done = c));
-    await fill(tester, SignInScreen.urlKey, 'https://s.example');
     await fill(tester, SignInScreen.emailKey, 'ann@x.io');
     await fill(tester, SignInScreen.passwordKey, 'nope-nope-nope');
     await tester.tap(find.byKey(SignInScreen.submitKey));
@@ -45,7 +44,7 @@ void main() {
   testWidgets('create an account', (tester) async {
     final fake = FakeBackend();
     ServerConfig? done;
-    await tester.pumpWidget(signIn(fake, onSignedIn: (c) => done = c, defaultUrl: 'https://s.example'));
+    await tester.pumpWidget(signIn(fake, onSignedIn: (c) => done = c));
     await tester.tap(find.byKey(SignInScreen.modeKey));
     await tester.pumpAndSettle();
     expect(find.byKey(SignInScreen.nameKey), findsOneWidget);
@@ -71,7 +70,7 @@ void main() {
     ServerConfig? done;
     String? opened;
     await tester.pumpWidget(signIn(fake,
-        onSignedIn: (c) => done = c, defaultUrl: 'https://s.example', google: (url) async {
+        onSignedIn: (c) => done = c, google: (url) async {
       opened = url;
       return 'good';
     }));
@@ -84,18 +83,25 @@ void main() {
         reason: 'the code is exchanged with the verifier whose hash started the sign-in');
   });
 
-  testWidgets('sign-in pre-fills the server URL (web: the page origin), saved URL wins', (tester) async {
-    String urlField() => tester.widget<TextField>(find.descendant(of: find.byKey(SignInScreen.urlKey), matching: find.byType(TextField))).controller!.text;
-    await tester.pumpWidget(MaterialApp(home: SignInScreen(onSignedIn: (_) {}, defaultUrl: 'https://inbox.example.com')));
-    expect(urlField(), 'https://inbox.example.com');
-    await tester.pumpWidget(MaterialApp(
-        home: SignInScreen(key: UniqueKey(), onSignedIn: (_) {}, defaultUrl: 'https://inbox.example.com', initialUrl: 'https://saved.example.com')));
-    expect(urlField(), 'https://saved.example.com');
+  testWidgets('the server address is built in: not shown, not editable', (tester) async {
+    await tester.pumpWidget(signIn(FakeBackend(), onSignedIn: (_) {}));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('s.example'), findsNothing);
+    expect(find.text('Server'), findsNothing);
+    expect(find.byType(TextField), findsNWidgets(2), reason: 'only email and password');
+  });
+
+  testWidgets('no Google button when the server has no Google sign-in', (tester) async {
+    final fake = FakeBackend()..google = false;
+    await tester.pumpWidget(signIn(fake, onSignedIn: (_) {}));
+    await tester.pumpAndSettle();
+    expect(find.byKey(SignInScreen.googleKey), findsNothing);
+    expect(find.byKey(SignInScreen.submitKey), findsOneWidget);
   });
 
   testWidgets('sign-in offers the demo', (tester) async {
     var demo = false;
-    await tester.pumpWidget(MaterialApp(home: SignInScreen(onSignedIn: (_) {}, onDemo: () => demo = true)));
+    await tester.pumpWidget(MaterialApp(home: SignInScreen(server: 'https://s.example', onSignedIn: (_) {}, onDemo: () => demo = true)));
     await tester.tap(find.byKey(SignInScreen.demoKey));
     expect(demo, isTrue);
   });

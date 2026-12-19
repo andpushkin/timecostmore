@@ -8,7 +8,7 @@ http.Client defaultHttpClient() => FetchClient(mode: RequestMode.cors);
 /// (`flutter build web --dart-define=SIEVE_SERVER=https://api.example.com`); otherwise the page's own origin.
 const _server = String.fromEnvironment('SIEVE_SERVER');
 
-String? defaultServerUrl() => _server.isNotEmpty ? _server : Uri.base.origin;
+String serverUrl() => _server.isNotEmpty ? _server : Uri.base.origin;
 
 /// The server sends the browser back to `{web_url or public_url}/?auth_code=…`.
 const googleClient = 'web';

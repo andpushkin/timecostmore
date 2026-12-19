@@ -6,7 +6,10 @@ import 'models.dart';
 
 http.Client defaultHttpClient() => http.Client();
 
-String? defaultServerUrl() => null;
+/// The backend the phone apps talk to, fixed at build time (`--dart-define=SIEVE_SERVER=…`); people can't change it.
+const _server = String.fromEnvironment('SIEVE_SERVER', defaultValue: 'https://timecostmorebackend.andpushkin.com');
+
+String serverUrl() => _server;
 
 /// The server sends the phone apps back to `app.sieve.inbox://auth?code=…`.
 const googleClient = 'app';
