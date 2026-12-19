@@ -81,22 +81,26 @@ class AccountsView extends StatelessWidget {
                         : n.connected
                             ? 'Connected · ${n.logins.join(', ')}'
                             : 'Not connected'),
-                    trailing: FilledButton.tonal(
-                      key: Key('connect-${n.network}'),
-                      onPressed: n.available ? () => _connect(context, n) : null,
-                      child: Text(n.connected ? 'Add' : 'Connect'),
-                    ),
+                    trailing: controller.readOnly
+                        ? null
+                        : FilledButton.tonal(
+                            key: Key('connect-${n.network}'),
+                            onPressed: n.available ? () => _connect(context, n) : null,
+                            child: Text(n.connected ? 'Add' : 'Connect'),
+                          ),
                   ),
                   for (final login in n.logins)
                     ListTile(
                       dense: true,
                       contentPadding: const EdgeInsets.only(left: 72, right: 16),
                       title: Text(login),
-                      trailing: TextButton(
-                        key: Key('disconnect-${n.network}-$login'),
-                        onPressed: () => _disconnect(context, n, login),
-                        child: const Text('Disconnect'),
-                      ),
+                      trailing: controller.readOnly
+                          ? null
+                          : TextButton(
+                              key: Key('disconnect-${n.network}-$login'),
+                              onPressed: () => _disconnect(context, n, login),
+                              child: const Text('Disconnect'),
+                            ),
                     ),
                 ]),
               ),

@@ -51,4 +51,26 @@ void main() {
     await tester.tap(find.text('Back to my account').first);
     expect(back, isTrue);
   });
+
+  testWidgets('a read-only view offers nothing to change', (tester) async {
+    await home(tester, FakeBackend()..readOnly = true);
+    Future<void> tab(String name) async {
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+    }
+
+    await tab('Hidden');
+    expect(find.text('Always show this sender'), findsNothing);
+    await tab('Contacts');
+    final pickers = tester.widgetList<SegmentedButton<int>>(find.byType(SegmentedButton<int>));
+    expect(pickers, isNotEmpty);
+    expect(pickers.every((p) => p.onSelectionChanged == null), isTrue, reason: 'rules can be seen, not changed');
+    await tab('Accounts');
+    expect(find.byKey(const Key('connect-whatsapp')), findsNothing);
+    expect(find.text('Disconnect'), findsNothing);
+    await tab('Settings');
+    expect(find.text('Save'), findsNothing);
+    expect(find.byKey(HomeScreen.forwarderKey), findsNothing);
+    expect(tester.widget<TextField>(find.byKey(HomeScreen.instructionsKey)).readOnly, isTrue);
+  });
 }

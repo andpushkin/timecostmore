@@ -24,6 +24,9 @@ class InboxController extends ChangeNotifier {
   final _older = <Folder, bool>{};
   final _loadingOlder = <Folder>{};
 
+  /// The super account is looking at this account: everything can be seen, nothing changed.
+  bool get readOnly => account?.readOnly ?? false;
+
   /// The server may have older messages in [view] than the ones loaded.
   bool hasOlder(Folder view) => _older[view] ?? false;
 

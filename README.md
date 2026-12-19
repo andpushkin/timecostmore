@@ -124,6 +124,10 @@ address, email and password (or **Create an account**), **Continue with Google**
   disconnect them. A new account opens here.
 - **Settings**: default policy, AI instructions, forwarder token, sign out.
 
+The server address is built in and never shown or editable: `flutter build … --dart-define=SIEVE_SERVER=https://…`
+(default `https://timecostmorebackend.andpushkin.com`). The Google button appears only when the server offers Google
+sign-in. A super account viewing another account sees everything but no buttons that would change it.
+
 The session token is stored in Android Keystore or iOS Keychain. HTTPS is required, except for `localhost` and the
 emulator host `10.0.2.2`. Google sign-in opens a browser tab and returns to the app via `app.sieve.inbox://auth`.
 
@@ -133,14 +137,14 @@ run `cd mobile && flutter build ipa`, or use a macOS CI runner. No code changes 
 ## Web app
 
 The web app is the same Flutter code as the phone apps (`mobile/lib`), compiled for browsers. Only two things differ, both
-in `mobile/lib/src/platform_web.dart`: HTTP goes through `fetch()` so the live stream works, and the server address
-defaults to the page's own origin. The backend serves it when `web_root` is set: the Docker image ships it at
+in `mobile/lib/src/platform_web.dart`: HTTP goes through `fetch()` so the live stream works, and the server address is
+the build-time `SIEVE_SERVER`, or else the page's own origin. The backend serves it when `web_root` is set: the Docker image ships it at
 `/srv/web`, so add `web_root = "/srv/web"` to `sieve.toml`. It then lives at `/` on the same origin as the API (no CORS).
 Unknown page paths return the app; unknown `/v1/*` paths stay 404. The browser keeps the session token in local storage
 (encrypted, but readable by anything running on that origin), so serve it only over HTTPS on a host you control.
 
-`dist/web` (or `sieve-web.zip` from the release) also works on any static host. There, use **Try the demo**, or enter the
-server URL. A server on another origin would need CORS, which sieve does not enable.
+`dist/web` (or `sieve-web.zip` from the release) also works on any static host when built with `SIEVE_SERVER` pointing at
+the backend, whose `web_url` must then be that page's address (CORS); otherwise use **Try the demo**.
 
 ## Deploy with bridges
 

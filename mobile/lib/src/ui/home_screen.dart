@@ -192,7 +192,7 @@ class _MessageList extends StatelessWidget {
                 final m = items[i];
                 return MessageTile(
                   message: m,
-                  onAlwaysShow: view == Folder.hidden ? () => controller.alwaysShow(m) : null,
+                  onAlwaysShow: view == Folder.hidden && !controller.readOnly ? () => controller.alwaysShow(m) : null,
                 );
               },
             ),
@@ -218,7 +218,7 @@ class _ContactsTabState extends State<_ContactsTab> {
     final defaultName = c.settings?.defaultPolicy.name.toUpperCase() ?? 'default';
     final theme = Theme.of(context);
     Widget card({required Key key, required String title, required String subtitle, required Policy? current,
-            required ValueChanged<Policy?> onChanged}) =>
+            required ValueChanged<Policy?>? onChanged}) =>
         Card(
           key: key,
           margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -246,7 +246,7 @@ class _ContactsTabState extends State<_ContactsTab> {
                   title: chat.label,
                   subtitle: '${chat.network} · ${chat.messageCount} messages',
                   current: c.policyForChat(chat),
-                  onChanged: (p) => c.setChatPolicy(chat, p),
+                  onChanged: c.readOnly ? null : (p) => c.setChatPolicy(chat, p),
                 );
               },
             );
@@ -262,7 +262,7 @@ class _ContactsTabState extends State<_ContactsTab> {
                   title: s.label,
                   subtitle: '${s.network} · ${s.messageCount} messages · ${s.blockedCount} blocked',
                   current: c.policyFor(s),
-                  onChanged: (p) => c.setSenderPolicy(s, p),
+                  onChanged: c.readOnly ? null : (p) => c.setSenderPolicy(s, p),
                 );
               },
             );
@@ -299,7 +299,8 @@ class PolicyPicker extends StatelessWidget {
 
   final Policy? current;
   final String defaultName;
-  final ValueChanged<Policy?> onChanged;
+  /// Null: shown, but can't be changed.
+  final ValueChanged<Policy?>? onChanged;
 
   @override
   Widget build(BuildContext context) => SegmentedButton<int>(
@@ -311,10 +312,12 @@ class PolicyPicker extends StatelessWidget {
           const ButtonSegment(value: 2, label: Text('Block')),
         ],
         selected: {current == null ? -1 : current!.index},
-        onSelectionChanged: (sel) {
-          final v = sel.single;
-          onChanged(v < 0 ? null : Policy.values[v]);
-        },
+        onSelectionChanged: onChanged == null
+            ? null
+            : (sel) {
+                final v = sel.single;
+                onChanged!(v < 0 ? null : Policy.values[v]);
+              },
       );
 }
 
@@ -406,7 +409,7 @@ class _SettingsTabState extends State<_SettingsTab> {
             DropdownMenuItem(value: Policy.ai, child: Text('Let AI decide')),
             DropdownMenuItem(value: Policy.block, child: Text('Block')),
           ],
-          onChanged: (p) => setState(() => _default = p ?? _default),
+          onChanged: c.readOnly ? null : (p) => setState(() => _default = p ?? _default),
         ),
         const SizedBox(height: 24),
         Text('AI filter instructions', style: Theme.of(context).textTheme.titleMedium),
@@ -414,6 +417,7 @@ class _SettingsTabState extends State<_SettingsTab> {
         TextField(
           key: HomeScreen.instructionsKey,
           controller: _instructions,
+          readOnly: c.readOnly,
           minLines: 3,
           maxLines: 8,
           decoration: const InputDecoration(
@@ -421,26 +425,28 @@ class _SettingsTabState extends State<_SettingsTab> {
             hintText: 'e.g. Show anything that needs my reply or action today. Hide promotions and group chatter.',
           ),
         ),
-        const SizedBox(height: 16),
-        FilledButton(
-          onPressed: () async {
-            await c.saveSettings(Settings(defaultPolicy: _default, aiInstructions: _instructions.text.trim()));
-            if (context.mounted && c.error == null) {
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved')));
-            }
-          },
-          child: const Text('Save'),
-        ),
-        const Divider(height: 48),
-        ListTile(
-          key: HomeScreen.forwarderKey,
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.key),
-          title: const Text('New forwarder token'),
-          subtitle: const Text('Lets another app send messages to Sieve (POST /v1/ingest). '
-              'Creating a new token stops the previous one.'),
-          onTap: () => _forwarderToken(context),
-        ),
+        if (!c.readOnly) ...[
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: () async {
+              await c.saveSettings(Settings(defaultPolicy: _default, aiInstructions: _instructions.text.trim()));
+              if (context.mounted && c.error == null) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved')));
+              }
+            },
+            child: const Text('Save'),
+          ),
+          const Divider(height: 48),
+          ListTile(
+            key: HomeScreen.forwarderKey,
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.key),
+            title: const Text('New forwarder token'),
+            subtitle: const Text('Lets another app send messages to Sieve (POST /v1/ingest). '
+                'Creating a new token stops the previous one.'),
+            onTap: () => _forwarderToken(context),
+          ),
+        ],
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: Icon(account?.readOnly ?? false ? Icons.arrow_back : Icons.logout),
