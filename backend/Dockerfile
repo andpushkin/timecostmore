@@ -57,11 +57,12 @@ COPY mobile/pubspec.yaml mobile/pubspec.lock ./
 RUN flutter pub get
 COPY mobile/lib ./lib
 COPY mobile/web ./web
+COPY deploy/web-stamp.sh deploy/web-stamp-check.sh ./
 # Empty: the app talks to the host that serves it. Set it when another host serves the web app (then set the
 # backend's web_url to that host, so the browser may call the API).
 ARG SIEVE_SERVER=""
 RUN flutter build web --release --no-web-resources-cdn --base-href / \
-      --dart-define=SIEVE_SERVER=${SIEVE_SERVER} && cp -r build/web /web
+      --dart-define=SIEVE_SERVER=${SIEVE_SERVER} && sh web-stamp.sh build/web && cp -r build/web /web
 
 FROM scratch AS web-export
 COPY --from=web /web /

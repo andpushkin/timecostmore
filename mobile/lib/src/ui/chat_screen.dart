@@ -487,7 +487,11 @@ class ChatSettingsSheet extends StatelessWidget {
                 for (final h in digestHourChoices)
                   option(
                     digestKey(h),
-                    h == 0 ? 'Check each message' : 'Summary every ${h == 1 ? 'hour' : '$h hours'}',
+                    h == 0
+                        ? 'Check each message'
+                        : h == 1
+                        ? 'Summary every hour'
+                        : 'Summary after an hour of quiet, or within $h hours',
                     h == 0
                         ? 'The AI looks at every message as it arrives'
                         : h == digestHourChoices.last
@@ -978,9 +982,15 @@ class _ChatScreenState extends State<ChatScreen> {
                         children: [
                           NetworkTag(conv.network, size: 12),
                           if (current.digestHours > 0)
-                            Text(
-                              ' · AI summary every ${current.digestHours} h',
-                              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                            Flexible(
+                              child: Text(
+                                current.digestHours == 1
+                                    ? ' · AI summary every hour'
+                                    : ' · AI summary after 1 h of quiet, within ${current.digestHours} h',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                              ),
                             ),
                         ],
                       ),

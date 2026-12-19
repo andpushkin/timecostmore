@@ -432,7 +432,8 @@ class InboxController extends ChangeNotifier {
     _notify();
   }
 
-  /// Sets how the AI treats [c] (each message, or a summary every 1, 2 or 4 hours) and when it notifies.
+  /// Sets how the AI treats [c] (each message, or a summary after an hour of quiet, within 1, 2 or 4 hours) and
+  /// when it notifies.
   Future<void> setChatSettings(Conversation c, {int? digestHours, NotifyLevel? notify}) async {
     final next = c.copyWith(digestHours: digestHours, notify: notify);
     var ok = false;

@@ -151,7 +151,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(SummaryRow), findsOneWidget);
     expect(find.text('Urgent'), findsOneWidget);
-    expect(find.textContaining('every 2 h'), findsWidgets);
+    expect(find.textContaining('AI summary after 1 h of quiet, within 2 h'), findsWidgets);
     expect(find.text('first'), findsNothing, reason: 'covered by the summary');
     await tester.tap(find.text('Show all 2 messages'));
     await tester.pumpAndSettle();
@@ -190,6 +190,8 @@ void main() {
     final c = await openFamily(tester, fake);
     await tester.tap(find.byKey(ChatScreen.settingsKey));
     await tester.pumpAndSettle();
+    expect(find.text('Summary after an hour of quiet, or within 4 hours'), findsOneWidget);
+    expect(find.text('Summary every hour'), findsOneWidget);
     await tester.tap(find.byKey(ChatSettingsSheet.digestKey(1)));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(ChatSettingsSheet.notifyKey(NotifyLevel.medium)));

@@ -331,7 +331,8 @@ async fn remove_push_token(Extension(me): Extension<Session>, Json(t): Json<Push
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Sets how the AI treats one chat (each message, or a summary every 1, 2 or 4 hours) and when it notifies.
+/// Sets how the AI treats one chat (each message, or a summary after an hour of quiet, within 1, 2 or 4 hours)
+/// and when it notifies.
 async fn put_chat_settings(Extension(me): Extension<Session>, Json(c): Json<ChatSettings>) -> ApiResult<StatusCode> {
     if !DIGEST_HOURS.contains(&c.digest_hours) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "digest_hours must be 0 (check each message), 1, 2 or 4".into()));

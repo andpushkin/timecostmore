@@ -286,9 +286,10 @@ impl Db {
         Ok(())
     }
 
-    /// Chats (account, network, chat) whose summary is due at `now` (ms): their oldest message waiting
-    /// for one arrived at least the chat's interval ago (4 h unless set; a chat switched to checking each
-    /// message gets its leftovers summarized at once).
+    /// Chats (account, network, chat) whose summary is due at `now` (ms): an hour has passed since their
+    /// newest message waiting for one, or, for a chat that keeps talking, the oldest arrived at least the
+    /// chat's interval ago (4 h unless set; a chat switched to checking each message gets its leftovers
+    /// summarized at once).
     pub fn due_digests(&self, now: i64) -> anyhow::Result<Vec<(i64, String, String)>> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
@@ -298,7 +299,8 @@ impl Db {
                AND m.id > (SELECT COALESCE(MAX(d.to_id), 0) FROM digests d
                            WHERE d.account_id = m.account_id AND d.network = m.network AND d.chat_id = m.chat_id)
              GROUP BY m.account_id, m.network, m.chat_id
-             HAVING MIN(m.received_at) + COALESCE(MAX(cs.digest_hours), 4) * 3600000 <= ?1",
+             HAVING MAX(m.received_at) + 3600000 <= ?1
+                 OR MIN(m.received_at) + COALESCE(MAX(cs.digest_hours), 4) * 3600000 <= ?1",
         )?;
         let rows = stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1162,16 +1164,44 @@ mod tests {
     }
 
     #[test]
-    fn digests_come_due_after_the_chats_interval_and_cover_what_is_pending() {
+    fn a_summary_comes_after_an_hour_of_quiet_or_at_the_latest_after_the_chats_interval() {
+        let db = Db::open_memory().unwrap();
+        let s = db.account(1);
+        let (min, hour, t0) = (60_000, 3_600_000, 1_000_000_000_000_i64);
+        let at = |id: i64, t: i64| {
+            s.lock().execute("UPDATE messages SET received_at = ?1 WHERE id = ?2", (t, id)).unwrap();
+        };
+        let quiet = |chat: &str, times: &[i64]| {
+            for (i, t) in times.iter().enumerate() {
+                at(put_digest_pending(&s, &group_msg(&format!("{chat}{i}"), chat, "anna", "hi")), *t);
+            }
+        };
+        quiet("calm", &[t0, t0 + 30 * min]);
+        let due = |now: i64| db.due_digests(now).unwrap().into_iter().map(|(_, _, c)| c).collect::<Vec<_>>();
+        assert!(due(t0 + hour).is_empty(), "the last message is only 30 min old");
+        assert_eq!(due(t0 + 90 * min), ["calm"], "an hour without messages");
+
+        // A chat that never goes quiet for an hour still gets its summary after its interval (4 h unless set).
+        let busy: Vec<i64> = (0..=8).map(|i| t0 + i * 30 * min).collect();
+        quiet("busy", &busy);
+        assert!(!due(t0 + 4 * hour - min).contains(&"busy".to_owned()), "still talking, and not 4 h yet");
+        assert!(due(t0 + 4 * hour).contains(&"busy".to_owned()), "4 h since the first message waiting");
+        s.put_chat_settings(&ChatSettings { network: "whatsapp".into(), chat_id: "busy".into(), group: true, digest_hours: 2, notify: Notify::High })
+            .unwrap();
+        assert!(due(t0 + 2 * hour).contains(&"busy".to_owned()), "a chat set to 2 h");
+    }
+
+    #[test]
+    fn digests_come_due_and_cover_what_is_pending() {
         let db = Db::open_memory().unwrap();
         let s = db.account(1);
         let first = put_digest_pending(&s, &group_msg("1", "grp", "anna", "party?"));
         let second = put_digest_pending(&s, &group_msg("2", "grp", "ben", "yes!"));
         put(&s, "3", "dm", "not pending", Verdict::Shown);
-        let received = s.chat_messages(View::Inbox, "whatsapp", "grp", None, 10).unwrap().last().unwrap().received_at;
+        let received = s.chat_messages(View::Inbox, "whatsapp", "grp", None, 10).unwrap().iter().map(|m| m.received_at).max().unwrap();
         let hour = 3_600_000;
-        assert!(db.due_digests(received + 3 * hour).unwrap().is_empty(), "4 h by default");
-        assert_eq!(db.due_digests(received + 4 * hour).unwrap(), [(1, "whatsapp".to_owned(), "grp".to_owned())]);
+        assert!(db.due_digests(received + hour - 1).unwrap().is_empty(), "not quiet for an hour yet");
+        assert_eq!(db.due_digests(received + hour).unwrap(), [(1, "whatsapp".to_owned(), "grp".to_owned())]);
 
         let (pending, omitted, last_id) = s.digest_pending("whatsapp", "grp", 1).unwrap();
         assert_eq!((pending.len(), pending[0].text.as_str(), omitted, last_id), (1, "yes!", 1, second));

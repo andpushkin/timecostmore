@@ -17,8 +17,9 @@ per person or per chat/channel what happens to its messages. Each account sees o
 Policy precedence: **sender rule → chat rule → default policy** (default `ai`). If the AI is unreachable or
 refuses, the message is **shown** (`ai_status: "unavailable"`), so nothing important is lost.
 
-**Group chats** aren't checked message by message: their messages show at once, and every 4 hours (or 1 or 2,
-set per chat) the AI writes a short summary of what was said and rates its urgency. A chat can be switched back to
+**Group chats** aren't checked message by message: their messages show at once, and once the chat has been quiet
+for an hour, or at the latest 4 hours (or 1 or 2, set per chat) after the first message waiting, the AI writes a short
+summary of what was said and rates its urgency. A chat can be switched back to
 checking each message. Every chat also has a **notify** level: every message, medium and high urgency, high only, or
 never (defaults: direct chats every message, groups high only). Messages waiting for a summary never notify on their
 own. Whether a chat is a group comes from the bridge (`com.beeper.room_type`), else from its messages.
@@ -322,8 +323,8 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 ## AI provider and cost
 
 Only messages from `ai`-policy senders go to the AI. Group chats are summarized together: when one is due, all of
-the account's group chats with new messages go in one request (more only for very busy accounts), so at the default
-4 hours that is about 6 requests a day, which leaves most of the free tier's daily limit for direct messages. `[ai] provider = "auto"` (the default) uses Claude when
+the account's group chats that are due go in one request (more only for very busy accounts); requests come at most
+every 5 minutes and usually far less often, which leaves most of the free tier's daily limit for direct messages. `[ai] provider = "auto"` (the default) uses Claude when
 `ANTHROPIC_API_KEY` is set, otherwise OpenRouter when `OPENROUTER_API_KEY` is set, otherwise no AI (those messages
 are shown, marked "AI filter unavailable"). `provider = "anthropic"` or `"openrouter"` picks one.
 

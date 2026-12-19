@@ -202,7 +202,8 @@ async fn serve(db_path: &str, import: Option<&str>) -> anyhow::Result<()> {
         }
     });
 
-    // Group chats get a summary every 1, 2 or 4 hours instead of an AI call per message.
+    // Group chats get a summary instead of an AI call per message: once a chat has been quiet for an hour, or
+    // within its 1, 2 or 4 hours if it keeps talking.
     let (digest_db, digest_pipeline) = (db.clone(), pipeline.clone());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(300));

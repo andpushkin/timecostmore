@@ -10,3 +10,5 @@
 !mobile/lib
 !mobile/web
 !deploy/web-nginx.conf
+!deploy/web-stamp.sh
+!deploy/web-stamp-check.sh
