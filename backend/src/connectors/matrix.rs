@@ -87,6 +87,13 @@ fn is_ghost(sender: &str, prefixes: &[(String, String)]) -> bool {
     network_for(sender, prefixes) != "matrix"
 }
 
+/// A plain Matrix user on our own homeserver: its server bot (admin room notices) or another Sieve account.
+/// Infrastructure, not a contact; bridged contacts are ghosts and stay.
+fn is_local_infrastructure(sender: &str, own_user: &str, prefixes: &[(String, String)]) -> bool {
+    let server = |u: &str| u.split_once(':').map(|(_, s)| s.to_owned());
+    !is_ghost(sender, prefixes) && !is_bridge_bot(sender, prefixes) && server(sender).is_some() && server(sender) == server(own_user)
+}
+
 /// Rooms we were invited to by a bridge bot or ghost (new chats). Other invites are ignored.
 pub fn invites_to_join(sync: &Value, own_user: &str, prefixes: &[(String, String)]) -> Vec<String> {
     let Some(invites) = sync["rooms"]["invite"].as_object() else { return Vec::new() };
@@ -379,7 +386,7 @@ pub fn extract(sync: &Value, own_user: &str, prefixes: &[(String, String)], name
                 _ => continue,
             }
             let (Some(sender), Some(event_id)) = (ev["sender"].as_str(), ev["event_id"].as_str()) else { continue };
-            if sender == own_user {
+            if sender == own_user || is_local_infrastructure(sender, own_user, prefixes) {
                 continue;
             }
             let Some(text) = message_text(&ev["content"], is_bridge_bot(sender, prefixes)) else { continue };
@@ -546,6 +553,20 @@ mod tests {
         let emote = by_id(&msgs, "$m1").unwrap();
         assert_eq!((emote.network.as_str(), emote.text.as_str()), ("matrix", "* waves"));
         assert_eq!(msgs.len(), 7, "t1, img, cap, bob, tg1, m1, botmsg");
+    }
+
+    #[test]
+    fn the_homeservers_own_users_are_not_messages() {
+        // Tuwunel's server bot announces new users in its admin room; other Sieve accounts live on the same server.
+        let sync = serde_json::json!({"rooms": {"join": {"!admin:hs": {"timeline": {"events": [
+            {"type": "m.room.message", "event_id": "$srv", "sender": "@conduit:hs", "origin_server_ts": 1, "content": {"msgtype": "m.text", "body": "New user registered"}},
+            {"type": "m.room.message", "event_id": "$peer", "sender": "@sieve_2_x:hs", "origin_server_ts": 2, "content": {"msgtype": "m.text", "body": "hi"}},
+            {"type": "m.room.message", "event_id": "$ghost", "sender": "@whatsapp_1:hs", "origin_server_ts": 3, "content": {"msgtype": "m.text", "body": "real"}},
+            {"type": "m.room.message", "event_id": "$remote", "sender": "@friend:matrix.org", "origin_server_ts": 4, "content": {"msgtype": "m.text", "body": "also real"}}
+        ]}}}}});
+        let msgs = extract(&sync, "@me:hs", &default_prefixes(), &mut NameCache::default());
+        let ids: Vec<_> = msgs.iter().map(|m| m.external_id.as_str()).collect();
+        assert_eq!(ids, ["$ghost", "$remote"]);
     }
 
     #[test]
