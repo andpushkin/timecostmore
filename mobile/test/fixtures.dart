@@ -159,7 +159,12 @@ class FakeBackend {
           case 'DELETE /v1/networks/telegram/logins/777':
             return http.StreamedResponse(const Stream.empty(), 204);
           case 'GET /v1/messages':
-            return _json(200, req.url.queryParameters['view'] == 'hidden' ? hidden : inbox);
+            // Like the server: newest first, ids below `before`, at most `limit`.
+            final q = req.url.queryParameters;
+            final before = int.tryParse(q['before'] ?? '');
+            final limit = int.tryParse(q['limit'] ?? '') ?? 50;
+            final all = q['view'] == 'hidden' ? hidden : inbox;
+            return _json(200, all.where((m) => before == null || (m['id'] as int) < before).take(limit).toList());
           case 'GET /v1/senders':
             return _json(200, [
               {'network': 'whatsapp', 'sender_id': '@whatsapp_1:hs', 'display_name': 'Mom', 'last_seen': 1, 'message_count': 3, 'blocked_count': 0}

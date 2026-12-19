@@ -16,7 +16,19 @@ List<StoredMessage> mergeNewest(List<StoredMessage> list, StoredMessage m) {
 class InboxController extends ChangeNotifier {
   InboxController(this.api);
 
+  /// Messages per request; a shorter page means the folder has nothing older.
+  static const pageSize = 50;
+
   final SieveApi api;
+
+  final _older = <Folder, bool>{};
+  final _loadingOlder = <Folder>{};
+
+  /// The server may have older messages in [view] than the ones loaded.
+  bool hasOlder(Folder view) => _older[view] ?? false;
+
+  /// Older messages of [view] are being fetched.
+  bool loadingOlder(Folder view) => _loadingOlder.contains(view);
 
   List<StoredMessage> inbox = const [];
   List<StoredMessage> hidden = const [];
@@ -62,8 +74,8 @@ class InboxController extends ChangeNotifier {
     _notify();
     await _guard(() async {
       final r = await Future.wait<Object>([
-        api.messages(),
-        api.messages(view: Folder.hidden),
+        api.messages(limit: pageSize),
+        api.messages(view: Folder.hidden, limit: pageSize),
         api.senders(),
         api.rules(),
         api.settings(),
@@ -72,6 +84,8 @@ class InboxController extends ChangeNotifier {
       ]);
       inbox = r[0] as List<StoredMessage>;
       hidden = r[1] as List<StoredMessage>;
+      _older[Folder.inbox] = inbox.length >= pageSize;
+      _older[Folder.hidden] = hidden.length >= pageSize;
       senders = r[2] as List<Sender>;
       rules = r[3] as List<Rule>;
       settings = r[4] as Settings;
@@ -145,10 +159,14 @@ class InboxController extends ChangeNotifier {
   /// Loads the next page of older messages for [view].
   Future<void> loadMore(Folder view) async {
     final current = view == Folder.inbox ? inbox : hidden;
-    if (current.isEmpty) return;
-    final older = await _guard(() => api.messages(view: view, before: current.last.id));
-    if (older == null || older.isEmpty) return;
-    var merged = current;
+    if (current.isEmpty || !hasOlder(view) || loadingOlder(view)) return;
+    _loadingOlder.add(view);
+    _notify();
+    final older = await _guard(() => api.messages(view: view, before: current.last.id, limit: pageSize));
+    _loadingOlder.remove(view);
+    if (older == null) return _notify(); // the error banner says why; the button stays to try again
+    _older[view] = older.length >= pageSize;
+    var merged = view == Folder.inbox ? inbox : hidden;
     for (final m in older) {
       merged = mergeNewest(merged, m);
     }

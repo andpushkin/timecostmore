@@ -173,7 +173,21 @@ class _MessageList extends StatelessWidget {
               separatorBuilder: (_, _) => const Divider(height: 1),
               itemBuilder: (context, i) {
                 if (i == items.length) {
-                  return TextButton(onPressed: () => controller.loadMore(view), child: const Text('Load older'));
+                  if (controller.loadingOlder(view)) {
+                    return const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: Center(child: SizedBox.square(dimension: 24, child: CircularProgressIndicator(strokeWidth: 2))),
+                    );
+                  }
+                  if (controller.hasOlder(view)) {
+                    return TextButton(onPressed: () => controller.loadMore(view), child: const Text('Load older'));
+                  }
+                  return Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Center(
+                      child: Text('No older messages', style: TextStyle(color: Theme.of(context).colorScheme.outline)),
+                    ),
+                  );
                 }
                 final m = items[i];
                 return MessageTile(
