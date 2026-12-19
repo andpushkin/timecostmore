@@ -237,8 +237,8 @@ impl GoogleAuth {
             .append_pair("scope", "openid email profile")
             .append_pair("state", &state)
             .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("prompt", "select_account");
+            // No `prompt`: someone already signed in to Google goes straight through, without choosing again.
+            .append_pair("code_challenge_method", "S256");
         url.into()
     }
 

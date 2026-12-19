@@ -36,6 +36,8 @@
   <script>
     // A sign-in result that came back here (the backend's web_url still pointing at /) belongs to the app.
     if (/[?&]auth_(code|error)=/.test(location.search) && "__APP_PATH__" !== "/") location.replace("__APP_PATH__" + location.search);
+    // Already signed in (the app keeps its session in this browser): straight to the app, no Google again.
+    else if (localStorage.getItem("FlutterSecureStorage.session_token") && "__APP_PATH__" !== "/") location.replace("__APP_PATH__");
     // The backend's address, set at build time (empty: this page's own host).
     const server = ("__SIEVE_SERVER__".startsWith("http") ? "__SIEVE_SERVER__" : location.origin).replace(/\/+$/, "");
     const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

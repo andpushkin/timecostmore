@@ -187,6 +187,7 @@ async fn google_web_sign_in_creates_account_and_session() {
     assert_eq!(query(&to_google, "client_id").as_deref(), Some("cid"));
     assert_eq!(query(&to_google, "redirect_uri").as_deref(), Some("https://sieve.test/v1/auth/google/callback"));
     assert_eq!(query(&to_google, "code_challenge_method").as_deref(), Some("S256"));
+    assert_eq!(query(&to_google, "prompt"), None, "a returning user is not asked to pick an account again");
     assert_eq!(query(&to_google, "scope").as_deref(), Some("openid email profile"));
     let state = query(&to_google, "state").unwrap();
 
