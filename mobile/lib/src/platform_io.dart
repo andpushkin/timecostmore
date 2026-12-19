@@ -15,6 +15,9 @@ const _server = String.fromEnvironment('SIEVE_SERVER', defaultValue: 'https://ti
 
 String serverUrl() => _server;
 
+/// The phone apps keep email and password next to Google (they have no secret address).
+bool passwordLogin() => true;
+
 /// The server sends the phone apps back to `app.sieve.inbox://auth?code=…`.
 const googleClient = 'app';
 

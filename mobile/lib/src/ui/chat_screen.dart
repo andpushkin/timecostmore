@@ -5,10 +5,23 @@ import 'package:flutter/material.dart';
 import '../controller.dart';
 import '../models.dart';
 import '../timeline.dart';
+import 'palette.dart';
 
 String _two(int n) => n.toString().padLeft(2, '0');
 
 String _clock(DateTime t) => '${_two(t.hour)}:${_two(t.minute)}';
+
+/// A network's name as it writes it: "WhatsApp", "Telegram".
+String networkName(String network) => switch (network) {
+  'whatsapp' => 'WhatsApp',
+  'telegram' => 'Telegram',
+  '' => '',
+  _ => network[0].toUpperCase() + network.substring(1),
+};
+
+/// Two messages written by the same person (me counts as one person).
+bool _sameAuthor(StoredMessage a, StoredMessage b) =>
+    a.isOutgoing == b.isOutgoing && (a.isOutgoing || a.senderId == b.senderId);
 
 bool _sameDay(DateTime a, DateTime b) => a.year == b.year && a.month == b.month && a.day == b.day;
 
@@ -22,7 +35,20 @@ String shortTime(DateTime t) {
 
 /// "Today", "Yesterday", or "3 December 2026" (day separators in a chat).
 String _dayLabel(DateTime t) {
-  const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const months = [
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December',
+  ];
   final now = DateTime.now();
   if (_sameDay(t, now)) return 'Today';
   if (_sameDay(t, now.subtract(const Duration(days: 1)))) return 'Yesterday';
@@ -37,7 +63,10 @@ Color _tint(String key, Brightness b) {
 }
 
 String _initials(String label) {
-  final words = label.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty && RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(w[0]));
+  final words = label
+      .trim()
+      .split(RegExp(r'\s+'))
+      .where((w) => w.isNotEmpty && RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(w[0]));
   final letters = words.take(2).map((w) => w.characters.first.toUpperCase()).join();
   return letters.isEmpty ? '#' : letters;
 }
@@ -53,92 +82,177 @@ class ChatAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final mark = switch (network) { 'whatsapp' => 'W', 'telegram' => 'T', '' => '?', _ => network[0].toUpperCase() };
+    final mark = switch (network) {
+      'whatsapp' => 'W',
+      'telegram' => 'T',
+      '' => '?',
+      _ => network[0].toUpperCase(),
+    };
     return SizedBox.square(
       dimension: radius * 2,
-      child: Stack(clipBehavior: Clip.none, children: [
-        CircleAvatar(
-          radius: radius,
-          backgroundColor: _tint(label, theme.brightness).withValues(alpha: 0.85),
-          child: Text(_initials(label), style: TextStyle(color: Colors.white, fontSize: radius * 0.7, fontWeight: FontWeight.w600)),
-        ),
-        Positioned(
-          right: -2,
-          bottom: -2,
-          child: Container(
-            padding: const EdgeInsets.all(3),
-            decoration: BoxDecoration(color: theme.colorScheme.surface, shape: BoxShape.circle),
-            child: CircleAvatar(
-              radius: radius * 0.3,
-              backgroundColor: network == 'telegram' ? const Color(0xFF2AABEE) : const Color(0xFF25A35A),
-              child: Text(mark, style: TextStyle(color: Colors.white, fontSize: radius * 0.3, fontWeight: FontWeight.bold)),
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          CircleAvatar(
+            radius: radius,
+            backgroundColor: _tint(label, theme.brightness).withValues(alpha: 0.85),
+            child: Text(
+              _initials(label),
+              style: TextStyle(color: Colors.white, fontSize: radius * 0.7, fontWeight: FontWeight.w600),
             ),
           ),
-        ),
-      ]),
+          Positioned(
+            right: -2,
+            bottom: -2,
+            child: Container(
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(color: theme.colorScheme.surface, shape: BoxShape.circle),
+              child: CircleAvatar(
+                radius: radius * 0.3,
+                backgroundColor: network == 'telegram' ? const Color(0xFF2AABEE) : const Color(0xFF25A35A),
+                child: Text(
+                  mark,
+                  style: TextStyle(color: Colors.white, fontSize: radius * 0.3, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
 
 /// One row of the chat list: avatar, name, latest message, time and unread count.
 class ConversationTile extends StatelessWidget {
-  const ConversationTile({super.key, required this.conversation, required this.onTap});
+  const ConversationTile({super.key, required this.conversation, required this.onTap, this.selected = false});
 
   final Conversation conversation;
   final VoidCallback onTap;
+
+  /// Open beside the list.
+  final bool selected;
 
   @override
   Widget build(BuildContext context) {
     final c = conversation;
     final theme = Theme.of(context);
+    final p = Palette.of(context);
     final unread = c.unread > 0;
     final summarized = c.digest != null && c.digest!.toId >= c.last.id;
-    return ListTile(
-      onTap: onTap,
-      leading: ChatAvatar(label: c.label, network: c.network),
-      title: Text(c.label,
-          maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: unread ? FontWeight.bold : FontWeight.w500)),
-      subtitle: Row(children: [
-        if (summarized) ...[
-          Icon(Icons.summarize_outlined, size: 16, color: _urgencyColor(theme, c.digest!.urgency)),
-          const SizedBox(width: 4),
-        ] else if (c.last.isHidden) ...[
-          Icon(Icons.filter_alt_outlined, size: 16, color: theme.colorScheme.outline),
-          const SizedBox(width: 4),
-        ],
-        Expanded(
-          child: Text(summarized ? c.digest!.summary : c.preview,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: c.last.isHidden && !summarized ? TextStyle(color: theme.colorScheme.outline, fontStyle: FontStyle.italic) : null),
+    return Material(
+      color: selected ? p.selected : p.list,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.only(left: 12),
+          child: Row(
+            children: [
+              ChatAvatar(label: c.label, network: c.network, radius: 25),
+              const SizedBox(width: 13),
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(0, 12, 14, 12),
+                  decoration: BoxDecoration(
+                    border: Border(bottom: BorderSide(color: p.divider)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              c.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 16.5,
+                                color: p.text,
+                                fontWeight: unread ? FontWeight.w600 : FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            shortTime(c.last.sentTime),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: unread ? p.badge : p.muted,
+                              fontWeight: unread ? FontWeight.w600 : null,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          if (summarized) ...[
+                            Icon(Icons.summarize_outlined, size: 16, color: _urgencyColor(theme, c.digest!.urgency)),
+                            const SizedBox(width: 4),
+                          ] else if (c.last.isHidden) ...[
+                            Icon(Icons.filter_alt_outlined, size: 16, color: p.muted),
+                            const SizedBox(width: 4),
+                          ],
+                          Expanded(
+                            child: Text(
+                              summarized ? c.digest!.summary : c.preview,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: p.muted,
+                                fontStyle: c.last.isHidden && !summarized ? FontStyle.italic : null,
+                              ),
+                            ),
+                          ),
+                          if (unread)
+                            Container(
+                              margin: const EdgeInsets.only(left: 6),
+                              constraints: const BoxConstraints(minWidth: 20),
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(color: p.badge, borderRadius: BorderRadius.circular(10)),
+                              child: Text(
+                                '${c.unread}',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.brightness == Brightness.dark ? p.list : Colors.white,
+                                ),
+                              ),
+                            )
+                          else if (c.hidden > 0)
+                            Tooltip(
+                              message: '${c.hidden} hidden by the AI filter',
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const SizedBox(width: 6),
+                                  Icon(Icons.filter_alt_outlined, size: 14, color: p.muted),
+                                  Text('${c.hidden}', style: TextStyle(fontSize: 12, color: p.muted)),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
-      ]),
-      trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
-        Text(shortTime(c.last.sentTime),
-            style: theme.textTheme.bodySmall?.copyWith(color: unread ? theme.colorScheme.primary : theme.colorScheme.outline)),
-        const SizedBox(height: 4),
-        if (unread)
-          Badge(label: Text('${c.unread}'), backgroundColor: theme.colorScheme.primary, textColor: theme.colorScheme.onPrimary)
-        else if (c.hidden > 0)
-          Tooltip(
-            message: '${c.hidden} hidden by the AI filter',
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Icon(Icons.filter_alt_outlined, size: 14, color: theme.colorScheme.outline),
-              Text('${c.hidden}', style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline)),
-            ]),
-          )
-        else
-          const SizedBox(height: 16),
-      ]),
+      ),
     );
   }
 }
 
 Color _urgencyColor(ThemeData theme, Urgency u) => switch (u) {
-      Urgency.high => theme.colorScheme.error,
-      Urgency.medium => theme.colorScheme.tertiary,
-      Urgency.low => theme.colorScheme.outline,
-    };
+  Urgency.high => theme.colorScheme.error,
+  Urgency.medium => theme.colorScheme.tertiary,
+  Urgency.low => theme.colorScheme.outline,
+};
 
 String _ago(DateTime t) {
   final d = DateTime.now().difference(t);
@@ -163,30 +277,58 @@ class SummaryRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final color = _urgencyColor(theme, digest.urgency);
-    final urgency = switch (digest.urgency) { Urgency.high => 'Urgent', Urgency.medium => 'Worth a look', Urgency.low => 'Nothing urgent' };
+    final urgency = switch (digest.urgency) {
+      Urgency.high => 'Urgent',
+      Urgency.medium => 'Worth a look',
+      Urgency.low => 'Nothing urgent',
+    };
     final n = digest.count > 0 ? digest.count : loaded;
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Icon(Icons.summarize_outlined, size: 18, color: color),
-              const SizedBox(width: 6),
-              Expanded(child: Text('AI summary · ${_ago(digest.createdTime)}', style: theme.textTheme.labelMedium)),
-              Text(urgency, style: theme.textTheme.labelMedium?.copyWith(color: color, fontWeight: FontWeight.w600)),
-            ]),
-            const SizedBox(height: 6),
-            Text(digest.summary),
-            Align(
-              alignment: Alignment.centerRight,
-              child: Text(open ? 'Hide messages' : 'Show ${n == 1 ? 'the message' : 'all $n messages'}',
-                  style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.primary)),
+    final p = Palette.of(context);
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: Card(
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          color: p.incoming,
+          elevation: 0.5,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8),
+            side: BorderSide(color: color.withValues(alpha: 0.5)),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.summarize_outlined, size: 18, color: color),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text('AI summary · ${_ago(digest.createdTime)}', style: theme.textTheme.labelMedium),
+                      ),
+                      Text(
+                        urgency,
+                        style: theme.textTheme.labelMedium?.copyWith(color: color, fontWeight: FontWeight.w600),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(digest.summary),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      open ? 'Hide messages' : 'Show ${n == 1 ? 'the message' : 'all $n messages'}',
+                      style: theme.textTheme.labelMedium?.copyWith(color: p.accent),
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ]),
+          ),
         ),
       ),
     );
@@ -204,22 +346,50 @@ class HiddenRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final muted = theme.colorScheme.outline;
+    final p = Palette.of(context);
     final n = messages.length;
-    final reasons = {for (final m in messages) if ((m.aiReason ?? '').isNotEmpty) m.aiReason!}.take(2).join('; ');
+    final reasons = {
+      for (final m in messages)
+        if ((m.aiReason ?? '').isNotEmpty) m.aiReason!,
+    }.take(2).join('; ');
     return Center(
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: ActionChip(
-          avatar: Icon(open ? Icons.expand_less : Icons.filter_alt_outlined, size: 18, color: muted),
-          label: Text(
-            open ? 'Hide again' : '$n ${n == 1 ? 'message' : 'messages'} hidden by AI${reasons.isEmpty ? '' : ' · $reasons'} · Show',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: muted),
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Material(
+          color: p.notice,
+          borderRadius: BorderRadius.circular(8),
+          elevation: 0.5,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(open ? Icons.expand_less : Icons.filter_alt_outlined, size: 16, color: p.noticeText),
+                  const SizedBox(width: 6),
+                  if (open)
+                    Text('Hide again', style: TextStyle(color: p.noticeText, fontSize: 12.5))
+                  else ...[
+                    Flexible(
+                      child: Text(
+                        '$n ${n == 1 ? 'message' : 'messages'} hidden by AI${reasons.isEmpty ? '' : ' · $reasons'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: p.noticeText, fontSize: 12.5),
+                      ),
+                    ),
+                    Text(' · ', style: TextStyle(color: p.noticeText, fontSize: 12.5)),
+                    Text(
+                      'Show',
+                      style: TextStyle(color: p.accent, fontSize: 12.5, fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
-          onPressed: onTap,
         ),
       ),
     );
@@ -243,57 +413,72 @@ class ChatSettingsSheet extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         final t = controller.thread;
-        final c = t != null && t.conversation.network == conversation.network && t.conversation.chatId == conversation.chatId
+        final c =
+            t != null && t.conversation.network == conversation.network && t.conversation.chatId == conversation.chatId
             ? t.conversation
             : conversation;
         final locked = controller.readOnly;
         Widget option(Key key, String title, String? subtitle, bool selected, VoidCallback onTap) => ListTile(
-              key: key,
-              dense: true,
-              enabled: !locked,
-              title: Text(title),
-              subtitle: subtitle == null ? null : Text(subtitle),
-              trailing: selected ? Icon(Icons.check, color: theme.colorScheme.primary) : null,
-              selected: selected,
-              onTap: selected ? null : onTap,
-            );
+          key: key,
+          dense: true,
+          enabled: !locked,
+          title: Text(title),
+          subtitle: subtitle == null ? null : Text(subtitle),
+          trailing: selected ? Icon(Icons.check, color: theme.colorScheme.primary) : null,
+          selected: selected,
+          onTap: selected ? null : onTap,
+        );
         Widget heading(String s) => Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Text(s, style: theme.textTheme.titleSmall?.copyWith(color: theme.colorScheme.primary)),
-            );
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: Text(s, style: theme.textTheme.titleSmall?.copyWith(color: theme.colorScheme.primary)),
+        );
         return SafeArea(
           child: SingleChildScrollView(
-            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-                child: Text(c.label, style: theme.textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
-              ),
-              if (locked)
-                const Padding(padding: EdgeInsets.fromLTRB(16, 4, 16, 0), child: Text('Read-only view: settings can’t be changed')),
-              heading('AI check'),
-              for (final h in digestHourChoices)
-                option(
-                  digestKey(h),
-                  h == 0 ? 'Check each message' : 'Summary every ${h == 1 ? 'hour' : '$h hours'}',
-                  h == 0
-                      ? 'The AI looks at every message as it arrives'
-                      : h == digestHourChoices.last
-                          ? 'Messages show at once; the AI sums them up (fewer AI calls)'
-                          : null,
-                  c.digestHours == h,
-                  () => controller.setChatSettings(c, digestHours: h),
-                ),
-              heading('Notify'),
-              for (final n in NotifyLevel.values)
-                option(notifyKey(n), n.label, null, c.notify == n, () => controller.setChatSettings(c, notify: n)),
-              if (c.digestHours > 0)
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                  child: Text('Messages waiting for a summary never notify on their own; the summary does, if urgent enough.',
-                      style: theme.textTheme.bodySmall),
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                  child: Text(
+                    c.label,
+                    style: theme.textTheme.titleMedium,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
-              const SizedBox(height: 8),
-            ]),
+                if (locked)
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 4, 16, 0),
+                    child: Text('Read-only view: settings can’t be changed'),
+                  ),
+                heading('AI check'),
+                for (final h in digestHourChoices)
+                  option(
+                    digestKey(h),
+                    h == 0 ? 'Check each message' : 'Summary every ${h == 1 ? 'hour' : '$h hours'}',
+                    h == 0
+                        ? 'The AI looks at every message as it arrives'
+                        : h == digestHourChoices.last
+                        ? 'Messages show at once; the AI sums them up (fewer AI calls)'
+                        : null,
+                    c.digestHours == h,
+                    () => controller.setChatSettings(c, digestHours: h),
+                  ),
+                heading('Notify'),
+                for (final n in NotifyLevel.values)
+                  option(notifyKey(n), n.label, null, c.notify == n, () => controller.setChatSettings(c, notify: n)),
+                if (c.digestHours > 0)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                    child: Text(
+                      'Messages waiting for a summary never notify on their own; the summary does, if urgent enough.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                const SizedBox(height: 8),
+              ],
+            ),
           ),
         );
       },
@@ -301,57 +486,181 @@ class ChatSettingsSheet extends StatelessWidget {
   }
 }
 
-/// One message in a chat: mine on the right, others on the left (with their name in groups).
+/// One message in a chat: mine on the right in green, others on the left in white (with their name in groups),
+/// the time inside the bubble. The first of a run from one person gets the tail (and the name).
 class MessageBubble extends StatelessWidget {
-  const MessageBubble({super.key, required this.message, required this.showSender, this.onAlwaysShow});
+  const MessageBubble({
+    super.key,
+    required this.message,
+    required this.showSender,
+    this.tail = true,
+    this.onAlwaysShow,
+  });
 
   static const alwaysShowKey = Key('always-show');
 
   final StoredMessage message;
 
-  /// A group: name who wrote it.
+  /// A group: name who wrote it (on the first of their run).
   final bool showSender;
 
-  /// Hidden folder: let this sender through from now on.
+  /// The first of a run of messages from one person.
+  final bool tail;
+
+  /// A hidden message: let this sender through from now on.
   final VoidCallback? onAlwaysShow;
 
   @override
   Widget build(BuildContext context) {
     final m = message;
     final theme = Theme.of(context);
+    final p = Palette.of(context);
     final mine = m.isOutgoing;
-    final small = theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant);
-    final width = MediaQuery.sizeOf(context).width;
-    return Align(
-      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: width * 0.8 > 560 ? 560 : width * 0.8),
-        child: Container(
-          margin: const EdgeInsets.symmetric(vertical: 3),
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-          decoration: BoxDecoration(
-            color: mine ? theme.colorScheme.primaryContainer : theme.colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(16),
-              topRight: const Radius.circular(16),
-              bottomLeft: Radius.circular(mine ? 16 : 4),
-              bottomRight: Radius.circular(mine ? 4 : 16),
-            ),
+    final color = mine ? p.outgoing : p.incoming;
+    final small = TextStyle(fontSize: 11, color: p.muted);
+    final body = TextStyle(fontSize: 14.5, height: 1.3, color: p.text);
+    const r = Radius.circular(8);
+    final bubble = Material(
+      color: color,
+      elevation: 0.6,
+      shadowColor: Colors.black38,
+      borderRadius: BorderRadius.only(
+        topLeft: !mine && tail ? Radius.zero : r,
+        topRight: mine && tail ? Radius.zero : r,
+        bottomLeft: r,
+        bottomRight: r,
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(9, 6, 8, 5),
+        // As wide as the text needs (up to the limit), not the whole row.
+        child: IntrinsicWidth(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (showSender && tail && !mine)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: Text(
+                    m.senderLabel,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: _tint(m.senderLabel, theme.brightness),
+                    ),
+                  ),
+                ),
+              // The time sits at the end of the text's last line when there is room, else on a line of its own on
+              // the right: an invisible copy of the text, ended by a blank as wide as the time, sizes the bubble.
+              Stack(
+                children: [
+                  ExcludeSemantics(
+                    child: Text.rich(
+                      TextSpan(
+                        text: m.text,
+                        children: const [WidgetSpan(child: SizedBox(width: 44, height: 12))],
+                      ),
+                      style: body.copyWith(color: Colors.transparent),
+                    ),
+                  ),
+                  Positioned.fill(child: Text(m.text, style: body)),
+                  Positioned(right: 0, bottom: 0, child: Text(_clock(m.sentTime), style: small)),
+                ],
+              ),
+              if (m.isHidden && (m.aiReason ?? '').isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text('Hidden by AI: ${m.aiReason}', style: small.copyWith(fontStyle: FontStyle.italic)),
+                ),
+              if (m.aiUnavailable)
+                Text('AI filter unavailable, not checked', style: small.copyWith(color: theme.colorScheme.error)),
+              if (onAlwaysShow != null)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    key: alwaysShowKey,
+                    style: TextButton.styleFrom(foregroundColor: p.accent, visualDensity: VisualDensity.compact),
+                    onPressed: onAlwaysShow,
+                    child: const Text('Always show this sender'),
+                  ),
+                ),
+            ],
           ),
-          // As wide as the text needs (up to the limit), not the whole row.
-          child: IntrinsicWidth(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
-            if (showSender && !mine)
-              Text(m.senderLabel,
-                  style: theme.textTheme.labelMedium?.copyWith(color: _tint(m.senderLabel, theme.brightness), fontWeight: FontWeight.w600)),
-            Text(m.text, style: theme.textTheme.bodyLarge),
-            if (m.isHidden && (m.aiReason ?? '').isNotEmpty) Text('AI: ${m.aiReason}', style: small?.copyWith(fontStyle: FontStyle.italic)),
-            if (m.aiUnavailable) Text('AI filter unavailable, not checked', style: small?.copyWith(color: theme.colorScheme.error)),
-            Text(_clock(m.sentTime), style: small, textAlign: TextAlign.right),
-            if (onAlwaysShow != null)
-              TextButton(key: alwaysShowKey, onPressed: onAlwaysShow, child: const Text('Always show this sender')),
-          ])),
         ),
+      ),
+    );
+    return Padding(
+      padding: EdgeInsets.only(top: tail ? 6 : 2, left: mine ? 56 : 8, right: mine ? 8 : 56),
+      child: Align(
+        alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560),
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              bubble,
+              if (tail)
+                Positioned(
+                  top: 0,
+                  left: mine ? null : -8,
+                  right: mine ? -8 : null,
+                  child: CustomPaint(size: const Size(8, 13), painter: _Tail(color, mine)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The little corner a bubble points with, on the side of whoever wrote it.
+class _Tail extends CustomPainter {
+  const _Tail(this.color, this.mine);
+
+  final Color color;
+  final bool mine;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = mine
+        ? (Path()
+            ..moveTo(0, 0)
+            ..lineTo(size.width, 0)
+            ..lineTo(0, size.height)
+            ..close())
+        : (Path()
+            ..moveTo(size.width, 0)
+            ..lineTo(0, 0)
+            ..lineTo(size.width, size.height)
+            ..close());
+    canvas.drawPath(path, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(_Tail old) => old.color != color || old.mine != mine;
+}
+
+/// A day's first message gets a chip with the date, like messengers do.
+class _DayChip extends StatelessWidget {
+  const _DayChip(this.day);
+
+  final DateTime day;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = Palette.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Center(
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+        decoration: BoxDecoration(
+          color: dark ? p.notice : p.incoming,
+          borderRadius: BorderRadius.circular(8),
+          boxShadow: const [BoxShadow(color: Color(0x1A000000), blurRadius: 1, offset: Offset(0, 1))],
+        ),
+        child: Text(_dayLabel(day), style: TextStyle(fontSize: 12.5, color: p.muted)),
       ),
     );
   }
@@ -360,7 +669,7 @@ class MessageBubble extends StatelessWidget {
 /// A conversation: all its messages as bubbles, oldest at the top, and a box to answer at the bottom. Messages
 /// the AI hid fold into one row, and a summary stands in for the messages it covers; a tap opens either.
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, required this.controller, required this.conversation});
+  const ChatScreen({super.key, required this.controller, required this.conversation, this.embedded = false});
 
   static const composerKey = Key('chat-composer');
   static const settingsKey = Key('chat-settings');
@@ -371,6 +680,9 @@ class ChatScreen extends StatefulWidget {
 
   final InboxController controller;
   final Conversation conversation;
+
+  /// Shown beside the chat list (wide screens) rather than as a screen of its own: no back arrow.
+  final bool embedded;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -384,7 +696,8 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Rows (hidden messages, summaries) opened to show their messages.
   final _open = <String>{};
 
-  void _toggle(TimelineItem item) => setState(() => _open.contains(item.key) ? _open.remove(item.key) : _open.add(item.key));
+  void _toggle(TimelineItem item) =>
+      setState(() => _open.contains(item.key) ? _open.remove(item.key) : _open.add(item.key));
 
   @override
   void initState() {
@@ -437,23 +750,38 @@ class _ChatScreenState extends State<ChatScreen> {
         final label = t?.conversation.label ?? conv.label;
         final current = t?.conversation ?? conv;
         final group = (current.group ?? false) || messages.any((m) => !m.isOutgoing && m.senderLabel != label);
-        final network = conv.network.isEmpty ? '' : conv.network[0].toUpperCase() + conv.network.substring(1);
+        final network = networkName(conv.network);
         final items = buildTimeline(messages, t?.digests ?? const []);
         final extra = t != null && (t.hasOlder || t.loadingOlder) ? 1 : 0;
+        final p = Palette.of(context);
         return Scaffold(
+          backgroundColor: p.wallpaper,
           appBar: AppBar(
-            titleSpacing: 0,
-            title: Row(children: [
-              ChatAvatar(label: label, network: conv.network, radius: 18),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  Text(current.digestHours > 0 ? '$network · AI summary every ${current.digestHours} h' : network,
-                      style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
-                ]),
-              ),
-            ]),
+            automaticallyImplyLeading: !widget.embedded,
+            titleSpacing: widget.embedded ? 16 : 0,
+            title: Row(
+              children: [
+                ChatAvatar(label: label, network: conv.network, radius: 20),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w500),
+                      ),
+                      Text(
+                        current.digestHours > 0 ? '$network · AI summary every ${current.digestHours} h' : network,
+                        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
             actions: [
               IconButton(
                 key: ChatScreen.settingsKey,
@@ -468,114 +796,163 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ],
           ),
-          body: Column(children: [
-            Expanded(
-              child: t == null || (t.loading && messages.isEmpty)
-                  ? const Center(child: CircularProgressIndicator())
-                  : messages.isEmpty
-                      ? const Center(child: Text('No messages here'))
-                      : ListView.builder(
-                          reverse: true,
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          itemCount: items.length + extra,
-                          itemBuilder: (context, i) {
-                            if (i == items.length) {
-                              return Center(
-                                child: t.loadingOlder
-                                    ? const Padding(
-                                        padding: EdgeInsets.all(12),
-                                        child: SizedBox.square(dimension: 24, child: CircularProgressIndicator(strokeWidth: 2)),
-                                      )
-                                    : TextButton(onPressed: c.loadOlderInChat, child: const Text('Load older')),
-                              );
-                            }
-                            final item = items[i];
-                            final older = i + 1 < items.length ? items[i + 1].messages.first : null;
-                            final first = item.messages.last;
-                            final body = _item(c, item, group);
-                            if (older != null && _sameDay(older.sentTime, first.sentTime)) return body;
-                            return Column(children: [
-                              Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 8),
-                                child: Chip(label: Text(_dayLabel(first.sentTime)), visualDensity: VisualDensity.compact),
-                              ),
-                              body,
-                            ]);
-                          },
-                        ),
-            ),
-            if (t != null) _footer(context, t),
-          ]),
+          body: Column(
+            children: [
+              Expanded(
+                child: t == null || (t.loading && messages.isEmpty)
+                    ? const Center(child: CircularProgressIndicator())
+                    : messages.isEmpty
+                    ? Center(
+                        child: Text('No messages here', style: TextStyle(color: p.muted)),
+                      )
+                    : ListView.builder(
+                        reverse: true,
+                        padding: EdgeInsets.symmetric(horizontal: widget.embedded ? 48 : 6, vertical: 8),
+                        itemCount: items.length + extra,
+                        itemBuilder: (context, i) {
+                          if (i == items.length) {
+                            return Center(
+                              child: t.loadingOlder
+                                  ? const Padding(
+                                      padding: EdgeInsets.all(12),
+                                      child: SizedBox.square(
+                                        dimension: 24,
+                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                      ),
+                                    )
+                                  : TextButton(onPressed: c.loadOlderInChat, child: const Text('Load older')),
+                            );
+                          }
+                          final item = items[i];
+                          final olderItem = i + 1 < items.length ? items[i + 1] : null;
+                          final older = olderItem?.messages.first;
+                          final first = item.messages.last;
+                          final sameDay = older != null && _sameDay(older.sentTime, first.sentTime);
+                          // A message right after another from the same person, same day: no tail, no name again.
+                          final tail =
+                              !(sameDay &&
+                                  olderItem is MessageItem &&
+                                  item is MessageItem &&
+                                  _sameAuthor(older, first));
+                          final body = _item(c, item, group, tail);
+                          if (sameDay) return body;
+                          return Column(children: [_DayChip(first.sentTime), body]);
+                        },
+                      ),
+              ),
+              if (t != null) _footer(context, t),
+            ],
+          ),
         );
       },
     );
   }
 
   /// One timeline item: a message, or a folded row that opens to show its messages (oldest first).
-  Widget _item(InboxController c, TimelineItem item, bool group) {
-    Widget bubble(StoredMessage m) => MessageBubble(
-          message: m,
-          showSender: group,
-          onAlwaysShow: m.isHidden && !c.readOnly ? () => c.alwaysShow(m) : null,
-        );
+  Widget _item(InboxController c, TimelineItem item, bool group, bool tail) {
+    Widget bubble(StoredMessage m, {bool tail = true}) => MessageBubble(
+      message: m,
+      showSender: group,
+      tail: tail,
+      onAlwaysShow: m.isHidden && !c.readOnly ? () => c.alwaysShow(m) : null,
+    );
     final open = _open.contains(item.key);
     final row = switch (item) {
       MessageItem() => null,
-      HiddenRun(:final messages) => HiddenRow(key: ChatScreen.foldKey(item), messages: messages, open: open, onTap: () => _toggle(item)),
-      SummaryBlock(:final digest, :final messages) =>
-        SummaryRow(key: ChatScreen.foldKey(item), digest: digest, loaded: messages.length, open: open, onTap: () => _toggle(item)),
+      HiddenRun(:final messages) => HiddenRow(
+        key: ChatScreen.foldKey(item),
+        messages: messages,
+        open: open,
+        onTap: () => _toggle(item),
+      ),
+      SummaryBlock(:final digest, :final messages) => SummaryRow(
+        key: ChatScreen.foldKey(item),
+        digest: digest,
+        loaded: messages.length,
+        open: open,
+        onTap: () => _toggle(item),
+      ),
     };
-    if (row == null) return bubble(item.messages.single);
+    if (row == null) return bubble(item.messages.single, tail: tail);
     if (!open) return row;
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [row, for (final m in item.messages.reversed) bubble(m)]);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [row, for (final m in item.messages.reversed) bubble(m)],
+    );
   }
 
   Widget _footer(BuildContext context, ChatThread t) {
     final c = widget.controller;
     final theme = Theme.of(context);
-    Widget note(String s) => Padding(
-          padding: const EdgeInsets.all(12),
-          child: Text(s, textAlign: TextAlign.center, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline)),
-        );
+    final p = Palette.of(context);
+    Widget note(String s) => Container(
+      color: p.panel,
+      padding: const EdgeInsets.all(14),
+      child: SafeArea(
+        top: false,
+        child: Text(
+          s,
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodySmall?.copyWith(color: p.muted),
+        ),
+      ),
+    );
     if (c.readOnly) return note('Read-only view: replies are off');
     if (!t.canReply) return note('This chat came in through the forwarder, so it cannot be answered from here');
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          if (t.replyError != null)
-            Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(t.replyError!, style: TextStyle(color: theme.colorScheme.error))),
-          Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
-            Expanded(
-              child: TextField(
-                key: ChatScreen.composerKey,
-                controller: _text,
-                minLines: 1,
-                maxLines: 5,
-                maxLength: 4000,
-                textCapitalization: TextCapitalization.sentences,
-                decoration: InputDecoration(
-                  hintText: 'Message',
-                  counterText: '',
-                  filled: true,
-                  isDense: true,
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(24), borderSide: BorderSide.none),
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+    return Container(
+      color: p.panel,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (t.replyError != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(t.replyError!, style: TextStyle(color: theme.colorScheme.error)),
                 ),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: ChatScreen.composerKey,
+                      controller: _text,
+                      minLines: 1,
+                      maxLines: 5,
+                      maxLength: 4000,
+                      textCapitalization: TextCapitalization.sentences,
+                      decoration: InputDecoration(
+                        hintText: 'Type a message',
+                        counterText: '',
+                        filled: true,
+                        fillColor: theme.brightness == Brightness.dark ? p.selected : Colors.white,
+                        isDense: true,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24),
+                          borderSide: BorderSide.none,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton.filled(
+                    key: ChatScreen.sendKey,
+                    style: IconButton.styleFrom(backgroundColor: p.accent, foregroundColor: Colors.white),
+                    tooltip: 'Send',
+                    onPressed: _sending ? null : _send,
+                    icon: _sending
+                        ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.send),
+                  ),
+                ],
               ),
-            ),
-            const SizedBox(width: 6),
-            IconButton.filled(
-              key: ChatScreen.sendKey,
-              tooltip: 'Send',
-              onPressed: _sending ? null : _send,
-              icon: _sending
-                  ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.send),
-            ),
-          ]),
-        ]),
+            ],
+          ),
+        ),
       ),
     );
   }

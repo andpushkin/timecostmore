@@ -99,6 +99,45 @@ void main() {
     expect(find.byKey(SignInScreen.submitKey), findsOneWidget);
   });
 
+  testWidgets('the public sign-in is only "Sign in with Google": no password, no new account, no demo', (tester) async {
+    final fake = FakeBackend();
+    ServerConfig? done;
+    await tester.pumpWidget(MaterialApp(
+      home: SignInScreen(
+        server: 'https://s.example',
+        passwordLogin: false,
+        onSignedIn: (c) => done = c,
+        apiFor: (url) => SieveApi(url, '', client: fake.client),
+        googleSignIn: (url) async => 'good',
+        onDemo: () {},
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byKey(SignInScreen.submitKey), findsNothing);
+    expect(find.byKey(SignInScreen.modeKey), findsNothing);
+    expect(find.byKey(SignInScreen.demoKey), findsNothing);
+    expect(find.text('Sign in with Google'), findsOneWidget);
+    await tester.tap(find.byKey(SignInScreen.googleKey));
+    await tester.pumpAndSettle();
+    expect(done?.token, 'sess-g');
+  });
+
+  testWidgets('the public sign-in says so when the server has no Google sign-in', (tester) async {
+    final fake = FakeBackend()..google = false;
+    await tester.pumpWidget(MaterialApp(
+      home: SignInScreen(
+        server: 'https://s.example',
+        passwordLogin: false,
+        onSignedIn: (_) {},
+        apiFor: (url) => SieveApi(url, '', client: fake.client),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.byKey(SignInScreen.googleKey), findsNothing);
+    expect(find.textContaining('not available'), findsOneWidget);
+  });
+
   testWidgets('sign-in offers the demo', (tester) async {
     var demo = false;
     await tester.pumpWidget(MaterialApp(home: SignInScreen(server: 'https://s.example', onSignedIn: (_) {}, onDemo: () => demo = true)));

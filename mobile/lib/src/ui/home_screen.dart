@@ -7,6 +7,7 @@ import '../models.dart';
 import '../push.dart';
 import 'accounts_screen.dart';
 import 'chat_screen.dart';
+import 'palette.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
@@ -24,6 +25,13 @@ class HomeScreen extends StatefulWidget {
   static const pushKey = Key('push');
   static const promptKey = Key('contact-prompt');
   static const contextKey = Key('ai-context');
+  static const welcomeKey = Key('welcome');
+  static const searchKey = Key('chat-search');
+  static const allFilterKey = Key('filter-all');
+  static const unreadFilterKey = Key('filter-unread');
+
+  /// From this width on, the chat opens beside the list (computers, tablets in landscape).
+  static const wideWidth = 900.0;
 
   final InboxController controller;
   final VoidCallback onSignOut;
@@ -49,6 +57,9 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Once the user picks a tab, we stop steering them to Accounts.
   bool _chose = false;
 
+  /// Wide screens: the chat open next to the list.
+  Conversation? _open;
+
   @override
   void initState() {
     super.initState();
@@ -70,120 +81,385 @@ class _HomeScreenState extends State<HomeScreen> {
     if (mounted) setState(() => _tab = _accountsTab);
   }
 
+  void _pick(int i) => setState(() {
+    _chose = true;
+    _tab = i;
+  });
+
+  static const _titles = ['Chats', 'Contacts', 'Accounts', 'Settings'];
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
     return ListenableBuilder(
       listenable: c,
-      builder: (context, _) => Scaffold(
-        appBar: AppBar(
-          title: const Text('Sieve'),
-          actions: [
-            if (widget.demo)
-              Padding(
-                padding: const EdgeInsets.only(right: 12),
-                child: Chip(label: const Text('DEMO'), visualDensity: VisualDensity.compact),
-              ),
-            Padding(
-              padding: const EdgeInsets.only(right: 16),
-              child: Tooltip(
-                message: c.live ? 'Live' : 'Offline, reconnecting',
-                child: Icon(Icons.circle, size: 12, color: c.live ? Colors.green : Colors.grey),
-              ),
-            ),
-          ],
+      builder: (context, _) => LayoutBuilder(
+        builder: (context, box) =>
+            box.maxWidth >= HomeScreen.wideWidth ? _wide(context, c, box.maxWidth) : _narrow(context, c),
+      ),
+    );
+  }
+
+  Widget _liveDot(InboxController c) => Tooltip(
+    message: c.live ? 'Live' : 'Offline, reconnecting',
+    child: Icon(Icons.circle, size: 10, color: c.live ? Palette.of(context).badge : Colors.grey),
+  );
+
+  Widget? _demoChip() => widget.demo ? const Chip(label: Text('DEMO'), visualDensity: VisualDensity.compact) : null;
+
+  /// Read-only view and connection problems, above everything else.
+  List<Widget> _banners(BuildContext context, InboxController c) => [
+    if (c.account?.readOnly ?? false)
+      Material(
+        color: Theme.of(context).colorScheme.tertiaryContainer,
+        child: ListTile(
+          dense: true,
+          leading: const Icon(Icons.visibility),
+          title: Text('Viewing ${_name(c.account!)} (read-only)'),
+          trailing: TextButton(onPressed: widget.onBackToOwn, child: const Text('Back to my account')),
         ),
-        body: Column(children: [
-          if (c.account?.readOnly ?? false)
-            Material(
-              color: Theme.of(context).colorScheme.tertiaryContainer,
-              child: ListTile(
-                dense: true,
-                leading: const Icon(Icons.visibility),
-                title: Text('Viewing ${_name(c.account!)} (read-only)'),
-                trailing: TextButton(onPressed: widget.onBackToOwn, child: const Text('Back to my account')),
+      ),
+    if (c.error != null)
+      Material(
+        color: Theme.of(context).colorScheme.errorContainer,
+        child: ListTile(
+          dense: true,
+          title: Text(c.error!),
+          trailing: c.unauthorized
+              ? TextButton(onPressed: widget.onSignOut, child: const Text('Sign in'))
+              : IconButton(icon: const Icon(Icons.refresh), onPressed: c.refresh),
+        ),
+      ),
+  ];
+
+  Widget _section(InboxController c) => switch (_tab) {
+    1 => _ContactsTab(controller: c),
+    _accountsTab => AccountsView(controller: c),
+    _ => _SettingsTab(
+      controller: c,
+      onSignOut: widget.onSignOut,
+      onViewAccount: widget.onViewAccount,
+      onBackToOwn: widget.onBackToOwn,
+    ),
+  };
+
+  Widget _messagesIcon(InboxController c, IconData icon) => Badge(
+    isLabelVisible: c.unreadChats > 0,
+    label: Text('${c.unreadChats}'),
+    backgroundColor: Palette.of(context).badge,
+    child: Icon(icon),
+  );
+
+  Widget _accountsIcon(InboxController c, IconData icon) =>
+      Badge(isLabelVisible: c.networks.isNotEmpty && !c.anyConnected, child: Icon(icon));
+
+  /// Phones: one screen at a time, sections at the bottom (like WhatsApp on a phone); a chat opens full screen.
+  Widget _narrow(BuildContext context, InboxController c) {
+    final p = Palette.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: p.list,
+        title: Text(
+          _tab == 0 ? 'Sieve' : _titles[_tab],
+          style: TextStyle(color: _tab == 0 ? p.accent : p.text, fontWeight: FontWeight.w600),
+        ),
+        actions: [
+          if (_demoChip() case final chip?) Padding(padding: const EdgeInsets.only(right: 12), child: chip),
+          Padding(padding: const EdgeInsets.only(right: 16), child: _liveDot(c)),
+        ],
+      ),
+      body: Column(
+        children: [
+          ..._banners(context, c),
+          Expanded(
+            child: _tab == 0
+                ? _ChatList(
+                    controller: c,
+                    onOpen: (conv) => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => ChatScreen(controller: c, conversation: conv),
+                      ),
+                    ),
+                  )
+                : _section(c),
+          ),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tab,
+        onDestinationSelected: _pick,
+        destinations: [
+          NavigationDestination(
+            icon: _messagesIcon(c, Icons.chat_bubble_outline),
+            selectedIcon: _messagesIcon(c, Icons.chat_bubble),
+            label: 'Messages',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.people_outline),
+            selectedIcon: Icon(Icons.people),
+            label: 'Contacts',
+          ),
+          NavigationDestination(icon: _accountsIcon(c, Icons.link), label: 'Accounts'),
+          const NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            selectedIcon: Icon(Icons.settings),
+            label: 'Settings',
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Computers: sections on the left edge, the chat list, and the open chat beside it (like WhatsApp Web).
+  Widget _wide(BuildContext context, InboxController c, double width) {
+    final p = Palette.of(context);
+    final open = _open;
+    final Widget content;
+    if (_tab == 0) {
+      content = Row(
+        children: [
+          SizedBox(
+            width: (width * 0.3).clamp(320.0, 440.0),
+            child: Column(
+              children: [
+                Container(
+                  color: p.list,
+                  padding: const EdgeInsets.fromLTRB(20, 16, 16, 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Chats',
+                          style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      if (_demoChip() case final chip?) Padding(padding: const EdgeInsets.only(right: 12), child: chip),
+                      _liveDot(c),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: _ChatList(controller: c, selected: open, onOpen: (conv) => setState(() => _open = conv)),
+                ),
+              ],
+            ),
+          ),
+          const VerticalDivider(width: 1),
+          Expanded(
+            child: open == null
+                ? const _Welcome(key: HomeScreen.welcomeKey)
+                : ChatScreen(
+                    key: ValueKey('chat-${open.network}-${open.chatId}'),
+                    controller: c,
+                    conversation: open,
+                    embedded: true,
+                  ),
+          ),
+        ],
+      );
+    } else {
+      content = Scaffold(
+        appBar: AppBar(automaticallyImplyLeading: false, title: Text(_titles[_tab])),
+        body: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: _section(c)),
+        ),
+      );
+    }
+    return Scaffold(
+      body: Row(
+        children: [
+          NavigationRail(
+            selectedIndex: _tab,
+            onDestinationSelected: _pick,
+            labelType: NavigationRailLabelType.all,
+            leading: Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: CircleAvatar(
+                radius: 20,
+                backgroundColor: p.accent,
+                child: const Icon(Icons.chat, color: Colors.white, size: 20),
               ),
             ),
-          if (c.error != null)
-            Material(
-              color: Theme.of(context).colorScheme.errorContainer,
-              child: ListTile(
-                dense: true,
-                title: Text(c.error!),
-                trailing: c.unauthorized
-                    ? TextButton(onPressed: widget.onSignOut, child: const Text('Sign in'))
-                    : IconButton(icon: const Icon(Icons.refresh), onPressed: c.refresh),
+            destinations: [
+              NavigationRailDestination(
+                icon: _messagesIcon(c, Icons.chat_bubble_outline),
+                selectedIcon: _messagesIcon(c, Icons.chat_bubble),
+                label: const Text('Messages'),
               ),
-            ),
-          Expanded(child: switch (_tab) {
-            0 => _ChatList(controller: c),
-            1 => _ContactsTab(controller: c),
-            _accountsTab => AccountsView(controller: c),
-            _ => _SettingsTab(
-                controller: c,
-                onSignOut: widget.onSignOut,
-                onViewAccount: widget.onViewAccount,
-                onBackToOwn: widget.onBackToOwn,
+              const NavigationRailDestination(
+                icon: Icon(Icons.people_outline),
+                selectedIcon: Icon(Icons.people),
+                label: Text('Contacts'),
               ),
-          }),
-        ]),
-        bottomNavigationBar: NavigationBar(
-          selectedIndex: _tab,
-          onDestinationSelected: (i) => setState(() {
-            _chose = true;
-            _tab = i;
-          }),
-          destinations: [
-            NavigationDestination(
-              icon: Badge(
-                isLabelVisible: c.unreadChats > 0,
-                label: Text('${c.unreadChats}'),
-                child: const Icon(Icons.chat_bubble_outline),
+              NavigationRailDestination(icon: _accountsIcon(c, Icons.link), label: const Text('Accounts')),
+              const NavigationRailDestination(
+                icon: Icon(Icons.settings_outlined),
+                selectedIcon: Icon(Icons.settings),
+                label: Text('Settings'),
               ),
-              label: 'Messages',
+            ],
+          ),
+          const VerticalDivider(width: 1),
+          Expanded(
+            child: Column(
+              children: [
+                ..._banners(context, c),
+                Expanded(child: content),
+              ],
             ),
-            const NavigationDestination(icon: Icon(Icons.people), label: 'Contacts'),
-            NavigationDestination(
-              icon: Badge(isLabelVisible: c.networks.isNotEmpty && !c.anyConnected, child: const Icon(Icons.link)),
-              label: 'Accounts',
-            ),
-            const NavigationDestination(icon: Icon(Icons.settings), label: 'Settings'),
-          ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Wide screens, no chat open yet.
+class _Welcome extends StatelessWidget {
+  const _Welcome({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final p = Palette.of(context);
+    final theme = Theme.of(context);
+    return ColoredBox(
+      color: p.panel,
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.forum_outlined, size: 96, color: p.muted.withValues(alpha: 0.5)),
+              const SizedBox(height: 20),
+              Text('Sieve', style: theme.textTheme.headlineSmall?.copyWith(color: p.text)),
+              const SizedBox(height: 8),
+              Text(
+                'Pick a chat on the left to read it.\nMessages the AI hid fold into one row inside each chat: tap it to see them.',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium?.copyWith(color: p.muted),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-/// Every chat, those with something to read first; a tap opens the conversation with all its messages.
-class _ChatList extends StatelessWidget {
-  const _ChatList({required this.controller});
+/// Every chat, those with something to read first, with a search box and an Unread filter; a tap opens one.
+class _ChatList extends StatefulWidget {
+  const _ChatList({required this.controller, required this.onOpen, this.selected});
 
   final InboxController controller;
+  final ValueChanged<Conversation> onOpen;
+
+  /// The chat open beside the list (wide screens).
+  final Conversation? selected;
+
+  @override
+  State<_ChatList> createState() => _ChatListState();
+}
+
+class _ChatListState extends State<_ChatList> {
+  final _search = TextEditingController();
+  bool _unreadOnly = false;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final chats = controller.conversations;
-    return RefreshIndicator(
-      onRefresh: controller.refresh,
-      child: chats.isEmpty
-          ? ListView(children: [
-              const SizedBox(height: 120),
-              const Center(child: Text('No messages yet')),
-            ])
-          : ListView.builder(
-              itemCount: chats.length,
-              itemBuilder: (context, i) => ConversationTile(
-                key: Key('conversation-${chats[i].network}-${chats[i].chatId}'),
-                conversation: chats[i],
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) => ChatScreen(controller: controller, conversation: chats[i]),
-                  ),
-                ),
+    final p = Palette.of(context);
+    final q = _search.text.trim().toLowerCase();
+    final all = widget.controller.conversations;
+    final chats = [
+      for (final c in all)
+        if ((!_unreadOnly || c.unread > 0) &&
+            (q.isEmpty || c.label.toLowerCase().contains(q) || c.preview.toLowerCase().contains(q)))
+          c,
+    ];
+    final sel = widget.selected;
+    Widget filter(Key key, String label, bool selected, VoidCallback onTap) => ChoiceChip(
+      key: key,
+      label: Text(label),
+      selected: selected,
+      showCheckmark: false,
+      shape: const StadiumBorder(),
+      side: BorderSide.none,
+      backgroundColor: p.panel,
+      selectedColor: p.accent.withValues(alpha: 0.18),
+      labelStyle: TextStyle(color: selected ? p.accent : p.muted, fontWeight: FontWeight.w500),
+      onSelected: (_) => onTap(),
+    );
+    return ColoredBox(
+      color: p.list,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: TextField(
+              key: HomeScreen.searchKey,
+              controller: _search,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                hintText: 'Search',
+                prefixIcon: const Icon(Icons.search, size: 20),
+                suffixIcon: q.isEmpty
+                    ? null
+                    : IconButton(icon: const Icon(Icons.close, size: 18), onPressed: () => setState(_search.clear)),
+                filled: true,
+                fillColor: p.panel,
+                isDense: true,
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(24), borderSide: BorderSide.none),
               ),
             ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+            child: Row(
+              children: [
+                filter(HomeScreen.allFilterKey, 'All', !_unreadOnly, () => setState(() => _unreadOnly = false)),
+                const SizedBox(width: 8),
+                filter(HomeScreen.unreadFilterKey, 'Unread', _unreadOnly, () => setState(() => _unreadOnly = true)),
+              ],
+            ),
+          ),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: widget.controller.refresh,
+              child: chats.isEmpty
+                  ? ListView(
+                      children: [
+                        const SizedBox(height: 120),
+                        Center(
+                          child: Text(
+                            all.isEmpty
+                                ? 'No messages yet'
+                                : (_unreadOnly && q.isEmpty ? 'No unread chats' : 'No chats found'),
+                            style: TextStyle(color: p.muted),
+                          ),
+                        ),
+                      ],
+                    )
+                  : ListView.builder(
+                      itemCount: chats.length,
+                      itemBuilder: (context, i) => ConversationTile(
+                        key: Key('conversation-${chats[i].network}-${chats[i].chatId}'),
+                        conversation: chats[i],
+                        selected: sel != null && sel.network == chats[i].network && sel.chatId == chats[i].chatId,
+                        onTap: () => widget.onOpen(chats[i]),
+                      ),
+                    ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -210,43 +486,55 @@ class _ContactsTabState extends State<_ContactsTab> {
       if (text != null) await c.setPrompt(scope, network, key, text);
     }
 
-    Widget card({required Key key, required String title, required String subtitle, required Policy? current,
-            required ValueChanged<Policy?>? onChanged, String? prompt, VoidCallback? onEditPrompt}) =>
-        Card(
-          key: key,
-          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(title, style: theme.textTheme.titleMedium),
-              Text(subtitle, style: theme.textTheme.bodySmall),
-              const SizedBox(height: 8),
-              PolicyPicker(current: current, defaultName: defaultName, onChanged: onChanged),
-              if (prompt != null)
-                InkWell(
-                  onTap: onEditPrompt,
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    Widget card({
+      required Key key,
+      required String title,
+      required String subtitle,
+      required Policy? current,
+      required ValueChanged<Policy?>? onChanged,
+      String? prompt,
+      VoidCallback? onEditPrompt,
+    }) => Card(
+      key: key,
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: theme.textTheme.titleMedium),
+            Text(subtitle, style: theme.textTheme.bodySmall),
+            const SizedBox(height: 8),
+            PolicyPicker(current: current, defaultName: defaultName, onChanged: onChanged),
+            if (prompt != null)
+              InkWell(
+                onTap: onEditPrompt,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
                       Icon(Icons.auto_awesome, size: 16, color: theme.colorScheme.primary),
                       const SizedBox(width: 8),
                       Expanded(child: Text(prompt, style: theme.textTheme.bodyMedium)),
                       if (onEditPrompt != null) Icon(Icons.edit, size: 16, color: theme.colorScheme.outline),
-                    ]),
-                  ),
-                )
-              else if (onEditPrompt != null)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: onEditPrompt,
-                    icon: const Icon(Icons.auto_awesome, size: 16),
-                    label: const Text('Add AI prompt'),
+                    ],
                   ),
                 ),
-            ]),
-          ),
-        );
+              )
+            else if (onEditPrompt != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: onEditPrompt,
+                  icon: const Icon(Icons.auto_awesome, size: 16),
+                  label: const Text('Add AI prompt'),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
 
     final Widget list;
     if (_chats) {
@@ -286,35 +574,39 @@ class _ContactsTabState extends State<_ContactsTab> {
               },
             );
     }
-    return Column(children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-        child: SegmentedButton<bool>(
-          segments: const [
-            ButtonSegment(value: false, label: Text('People'), icon: Icon(Icons.person)),
-            ButtonSegment(value: true, label: Text('Chats'), icon: Icon(Icons.forum)),
-          ],
-          selected: {_chats},
-          onSelectionChanged: (s) => setState(() => _chats = s.single),
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+          child: SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(value: false, label: Text('People'), icon: Icon(Icons.person)),
+              ButtonSegment(value: true, label: Text('Chats'), icon: Icon(Icons.forum)),
+            ],
+            selected: {_chats},
+            onSelectionChanged: (s) => setState(() => _chats = s.single),
+          ),
         ),
-      ),
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Text(
-          _chats
-              ? 'A rule for a chat covers everyone in it. A rule for a person wins over the chat rule.'
-              : 'Allow: always show. AI: let the AI decide. Block: never show.',
-          style: theme.textTheme.bodySmall,
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text(
+            _chats
+                ? 'A rule for a chat covers everyone in it. A rule for a person wins over the chat rule.'
+                : 'Allow: always show. AI: let the AI decide. Block: never show.',
+            style: theme.textTheme.bodySmall,
+          ),
         ),
-      ),
-      Expanded(child: list),
-    ]);
+        Expanded(child: list),
+      ],
+    );
   }
 }
 
 /// Asks for one contact's AI prompt. Returns the new text ('' to remove it), or null when cancelled.
-Future<String?> _askPrompt(BuildContext context, String who, String? current) =>
-    showDialog<String>(context: context, builder: (_) => _PromptDialog(who: who, current: current));
+Future<String?> _askPrompt(BuildContext context, String who, String? current) => showDialog<String>(
+  context: context,
+  builder: (_) => _PromptDialog(who: who, current: current),
+);
 
 class _PromptDialog extends StatefulWidget {
   const _PromptDialog({required this.who, required this.current});
@@ -337,29 +629,33 @@ class _PromptDialogState extends State<_PromptDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-        title: Text('AI prompt for ${widget.who}'),
-        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text("Added to your account's AI instructions when the AI decides about messages here."),
-          const SizedBox(height: 12),
-          TextField(
-            key: HomeScreen.promptKey,
-            controller: _text,
-            autofocus: true,
-            minLines: 3,
-            maxLines: 8,
-            maxLength: 4000,
-            decoration: const InputDecoration(
-              border: OutlineInputBorder(),
-              hintText: 'e.g. Always show questions to me. Hide forwarded videos.',
-            ),
+    title: Text('AI prompt for ${widget.who}'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text("Added to your account's AI instructions when the AI decides about messages here."),
+        const SizedBox(height: 12),
+        TextField(
+          key: HomeScreen.promptKey,
+          controller: _text,
+          autofocus: true,
+          minLines: 3,
+          maxLines: 8,
+          maxLength: 4000,
+          decoration: const InputDecoration(
+            border: OutlineInputBorder(),
+            hintText: 'e.g. Always show questions to me. Hide forwarded videos.',
           ),
-        ]),
-        actions: [
-          if (widget.current != null) TextButton(onPressed: () => Navigator.pop(context, ''), child: const Text('Remove')),
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(context, _text.text), child: const Text('Save')),
-        ],
-      );
+        ),
+      ],
+    ),
+    actions: [
+      if (widget.current != null) TextButton(onPressed: () => Navigator.pop(context, ''), child: const Text('Remove')),
+      TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+      FilledButton(onPressed: () => Navigator.pop(context, _text.text), child: const Text('Save')),
+    ],
+  );
 }
 
 /// Default / Allow / AI / Block for one sender or chat.
@@ -368,26 +664,27 @@ class PolicyPicker extends StatelessWidget {
 
   final Policy? current;
   final String defaultName;
+
   /// Null: shown, but can't be changed.
   final ValueChanged<Policy?>? onChanged;
 
   @override
   Widget build(BuildContext context) => SegmentedButton<int>(
-        showSelectedIcon: false,
-        segments: [
-          ButtonSegment(value: -1, label: Text('Default', semanticsLabel: 'Default ($defaultName)')),
-          const ButtonSegment(value: 0, label: Text('Allow')),
-          const ButtonSegment(value: 1, label: Text('AI')),
-          const ButtonSegment(value: 2, label: Text('Block')),
-        ],
-        selected: {current == null ? -1 : current!.index},
-        onSelectionChanged: onChanged == null
-            ? null
-            : (sel) {
-                final v = sel.single;
-                onChanged!(v < 0 ? null : Policy.values[v]);
-              },
-      );
+    showSelectedIcon: false,
+    segments: [
+      ButtonSegment(value: -1, label: Text('Default', semanticsLabel: 'Default ($defaultName)')),
+      const ButtonSegment(value: 0, label: Text('Allow')),
+      const ButtonSegment(value: 1, label: Text('AI')),
+      const ButtonSegment(value: 2, label: Text('Block')),
+    ],
+    selected: {current == null ? -1 : current!.index},
+    onSelectionChanged: onChanged == null
+        ? null
+        : (sel) {
+            final v = sel.single;
+            onChanged!(v < 0 ? null : Policy.values[v]);
+          },
+  );
 }
 
 class _SettingsTab extends StatefulWidget {
@@ -420,11 +717,15 @@ class _SettingsTabState extends State<_SettingsTab> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Forwarder token'),
-        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('Send it as "Authorization: Bearer <token>". It is shown only once.'),
-          const SizedBox(height: 12),
-          SelectableText(token, style: const TextStyle(fontFamily: 'monospace')),
-        ]),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Send it as "Authorization: Bearer <token>". It is shown only once.'),
+            const SizedBox(height: 12),
+            SelectableText(token, style: const TextStyle(fontFamily: 'monospace')),
+          ],
+        ),
         actions: [
           TextButton(
             onPressed: () => Clipboard.setData(ClipboardData(text: token)),
@@ -448,11 +749,13 @@ class _SettingsTabState extends State<_SettingsTab> {
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.account_circle, size: 40),
             title: Text(_name(account)),
-            subtitle: Text(account.readOnly
-                ? 'Viewed read-only by the super account'
-                : account.google
-                    ? 'Signed in with Google'
-                    : 'Signed in with email'),
+            subtitle: Text(
+              account.readOnly
+                  ? 'Viewed read-only by the super account'
+                  : account.google
+                  ? 'Signed in with Google'
+                  : 'Signed in with email',
+            ),
           ),
         if (account != null && account.admin && !account.readOnly)
           ListTile(
@@ -498,8 +801,10 @@ class _SettingsTabState extends State<_SettingsTab> {
         const SizedBox(height: 24),
         Text('Earlier messages the AI sees', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
-        Text('The latest messages of the same chat help the AI understand a short reply like "OK, 7 works".',
-            style: Theme.of(context).textTheme.bodySmall),
+        Text(
+          'The latest messages of the same chat help the AI understand a short reply like "OK, 7 works".',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
         const SizedBox(height: 8),
         DropdownButtonFormField<int>(
           key: HomeScreen.contextKey,
@@ -522,7 +827,9 @@ class _SettingsTabState extends State<_SettingsTab> {
           const SizedBox(height: 16),
           FilledButton(
             onPressed: () async {
-              await c.saveSettings(Settings(defaultPolicy: _default, aiInstructions: _instructions.text.trim(), aiContext: _context));
+              await c.saveSettings(
+                Settings(defaultPolicy: _default, aiInstructions: _instructions.text.trim(), aiContext: _context),
+              );
               if (context.mounted && c.error == null) {
                 ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved')));
               }
@@ -550,9 +857,11 @@ class _SettingsTabState extends State<_SettingsTab> {
               contentPadding: EdgeInsets.zero,
               leading: Icon(c.notifier.enabled ? Icons.notifications_active : Icons.notifications_off),
               title: const Text('Notifications in this browser'),
-              subtitle: Text(c.notifier.enabled
-                  ? 'On while Sieve is open. Each chat sets what notifies (chat → ⚙).'
-                  : 'Off. Turn on to hear about urgent messages and summaries.'),
+              subtitle: Text(
+                c.notifier.enabled
+                    ? 'On while Sieve is open. Each chat sets what notifies (chat → ⚙).'
+                    : 'Off. Turn on to hear about urgent messages and summaries.',
+              ),
               trailing: c.notifier.enabled
                   ? null
                   : TextButton(
@@ -568,8 +877,10 @@ class _SettingsTabState extends State<_SettingsTab> {
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.key),
             title: const Text('New forwarder token'),
-            subtitle: const Text('Lets another app send messages to Sieve (POST /v1/ingest). '
-                'Creating a new token stops the previous one.'),
+            subtitle: const Text(
+              'Lets another app send messages to Sieve (POST /v1/ingest). '
+              'Creating a new token stops the previous one.',
+            ),
             onTap: () => _forwarderToken(context),
           ),
         ],
@@ -623,26 +934,30 @@ class _AllAccountsScreenState extends State<AllAccountsScreen> {
         builder: (context, snap) {
           if (snap.hasError) return Center(child: Text('Could not load accounts (${snap.error})'));
           if (!snap.hasData) return const Center(child: CircularProgressIndicator());
-          return ListView(children: [
-            if (_error != null)
-              Material(
-                color: Theme.of(context).colorScheme.errorContainer,
-                child: ListTile(dense: true, title: Text(_error!)),
-              ),
-            for (final a in snap.data!)
-              ListTile(
-                leading: Icon(a.admin ? Icons.admin_panel_settings : Icons.account_circle),
-                title: Text(_name(a)),
-                subtitle: Text([
-                  if (a.name != null && a.email != null) a.name!,
-                  if (a.google) 'Google',
-                  if (a.hasPassword) 'password',
-                  if (a.admin) 'super account',
-                ].join(' · ')),
-                trailing: const Icon(Icons.visibility),
-                onTap: () => _open(a),
-              ),
-          ]);
+          return ListView(
+            children: [
+              if (_error != null)
+                Material(
+                  color: Theme.of(context).colorScheme.errorContainer,
+                  child: ListTile(dense: true, title: Text(_error!)),
+                ),
+              for (final a in snap.data!)
+                ListTile(
+                  leading: Icon(a.admin ? Icons.admin_panel_settings : Icons.account_circle),
+                  title: Text(_name(a)),
+                  subtitle: Text(
+                    [
+                      if (a.name != null && a.email != null) a.name!,
+                      if (a.google) 'Google',
+                      if (a.hasPassword) 'password',
+                      if (a.admin) 'super account',
+                    ].join(' · '),
+                  ),
+                  trailing: const Icon(Icons.visibility),
+                  onTap: () => _open(a),
+                ),
+            ],
+          );
         },
       ),
     );

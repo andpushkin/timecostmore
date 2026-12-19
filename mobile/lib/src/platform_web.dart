@@ -16,6 +16,9 @@ const _server = String.fromEnvironment('SIEVE_SERVER');
 
 String serverUrl() => _server.isNotEmpty ? _server : Uri.base.origin;
 
+/// The public page (/) offers only Google; /test (linked from nowhere) adds email and password.
+bool passwordLogin() => RegExp(r'^/test(/|$)').hasMatch(web.window.location.pathname);
+
 /// The server sends the browser back to `{web_url or public_url}/?auth_code=…`.
 const googleClient = 'web';
 

@@ -3,9 +3,9 @@
 listen = "0.0.0.0:8787"
 hidden_retention_days = 14
 public_url = "https://timecostmorebackend.andpushkin.com"
-# The web app lives on its own host, at /test/ (/ is only "Sign in with Google"): that host may call this API, and
-# Google sign-in returns web users into the app.
-web_url = "https://timecostmore.andpushkin.com/test"
+# The web app lives on its own host (setup.sh keeps this in step): that host may call this API, and Google sign-in
+# returns web users into the app.
+web_url = "https://timecostmore.andpushkin.com"
 
 [auth]
 registration = true

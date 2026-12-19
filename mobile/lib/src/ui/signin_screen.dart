@@ -7,6 +7,7 @@ import '../models.dart';
 import '../platform.dart' as platform;
 
 /// Sign in (email/password or Google) or create an account, on the built-in server ([server], never shown).
+/// With [passwordLogin] off (the public web page) it is only "Sign in with Google".
 class SignInScreen extends StatefulWidget {
   const SignInScreen({
     super.key,
@@ -16,6 +17,7 @@ class SignInScreen extends StatefulWidget {
     this.googleSignIn,
     this.initialError,
     this.onDemo,
+    this.passwordLogin = true,
   });
 
   static const emailKey = Key('signin-email');
@@ -42,6 +44,9 @@ class SignInScreen extends StatefulWidget {
 
   /// Starts the app on built-in sample data (no server needed).
   final VoidCallback? onDemo;
+
+  /// Email and password (and creating an account, and the demo); off: only Google.
+  final bool passwordLogin;
 
   @override
   State<SignInScreen> createState() => _SignInScreenState();
@@ -130,8 +135,57 @@ class _SignInScreenState extends State<SignInScreen> {
     });
   }
 
+  /// The public page: the app's name and one button, like a messenger's welcome screen.
+  Widget _googleOnly(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(32),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                CircleAvatar(
+                  radius: 40,
+                  backgroundColor: theme.colorScheme.primary,
+                  child: Icon(Icons.chat, size: 40, color: theme.colorScheme.onPrimary),
+                ),
+                const SizedBox(height: 20),
+                Text('Sieve', style: theme.textTheme.headlineMedium),
+                const SizedBox(height: 8),
+                Text('Your WhatsApp and Telegram chats in one place, with the noise filtered out.',
+                    textAlign: TextAlign.center, style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+                const SizedBox(height: 32),
+                if (_google == false)
+                  Text('Sign-in is not available right now.', style: TextStyle(color: theme.colorScheme.error))
+                else
+                  OutlinedButton.icon(
+                    key: SignInScreen.googleKey,
+                    onPressed: _busy ? null : _googleSignIn,
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+                      shape: const StadiumBorder(),
+                    ),
+                    icon: const Icon(Icons.account_circle),
+                    label: const Text('Sign in with Google'),
+                  ),
+                if (_error != null) ...[
+                  const SizedBox(height: 16),
+                  Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: theme.colorScheme.error)),
+                ],
+                if (_busy) const Padding(padding: EdgeInsets.only(top: 16), child: CircularProgressIndicator()),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!widget.passwordLogin) return _googleOnly(context);
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(title: Text(_register ? 'Create your Sieve account' : 'Sign in to Sieve')),

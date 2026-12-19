@@ -122,10 +122,9 @@ jobs:
           context: .
           file: backend/Dockerfile
           target: web-site
-          # The app at /test/; / is only "Sign in with Google" (the backend's web_url is .../test).
+          # The app at /, Google sign-in only; /test adds email and password (the backend's web_url is this host).
           build-args: |
             SIEVE_SERVER=https://timecostmorebackend.andpushkin.com
-            WEB_APP_PATH=/test/
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.webmeta.outputs.tags }}
           labels: ${{ steps.webmeta.outputs.labels }}

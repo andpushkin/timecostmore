@@ -127,8 +127,11 @@ The backend uses about 7 MB of RAM when idle.
 
 ## Mobile app (Android now, iOS later; same code as the web app)
 
-`mobile/` is a Flutter app, so one Dart codebase serves both Android and iOS. It opens on **sign in**: server
-address, email and password (or **Create an account**), **Continue with Google**, or **Try the demo**. Then its tabs:
+`mobile/` is a Flutter app, so one Dart codebase serves both Android and iOS. It opens on **sign in**: email and
+password (or **Create an account**), **Continue with Google**, or **Try the demo**. The web app at `/` shows only
+**Sign in with Google**; `/test` shows the full sign-in. It looks like WhatsApp: on a phone one screen at a time with
+the sections at the bottom; on a computer (900 px and wider) like WhatsApp Web, the sections on the left edge, the chat
+list (search, All / Unread) and the open chat beside it. Its sections:
 
 - **Messages** (live) is one list of chats like a messenger's: avatar, name, latest message, time and unread count,
   the most recent first (chats holding only hidden messages come last). A chat opens as a conversation (bubbles by
@@ -202,11 +205,10 @@ the backend, whose `web_url` must then be that page's address (CORS); otherwise 
 
 ### Deploy to andpushkin.com
 
-Live at https://timecostmore.andpushkin.com (only "Sign in with Google"; the web app itself is at
-https://timecostmore.andpushkin.com/test/) and https://timecostmorebackend.andpushkin.com (API; the phone apps use this
-address). The sign-in page (`deploy/web-landing/index.html`) starts Google sign-in the way the app does and the backend
-(`web_url` = `…/test`) sends the browser back into the app, signed in. The web image is built with
-`WEB_APP_PATH=/test/`; without it the app is at `/` and there is no separate sign-in page. `deploy/andpushkin/` holds the server's compose project: Tuwunel, the WhatsApp bridge, sieve
+Live at https://timecostmore.andpushkin.com (the web app; signed out it offers only "Sign in with Google") and
+https://timecostmorebackend.andpushkin.com (API; the phone apps use this address). https://timecostmore.andpushkin.com/test
+is the same app with the email and password sign-in too (for the super account); it is linked from nowhere. The backend's
+`web_url` (set by `setup.sh`) sends the browser back to `/` after Google, signed in. `deploy/andpushkin/` holds the server's compose project: Tuwunel, the WhatsApp bridge, sieve
 and the web app (nginx, built with `SIEVE_SERVER` = the backend address; the backend's `web_url` lets that page call
 it). Caddy and TLS come from the `andpushkin` repo, whose `caddy/Caddyfile` routes both names to these containers over
 its Docker network.

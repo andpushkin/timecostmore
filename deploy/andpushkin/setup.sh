@@ -81,4 +81,11 @@ if [ "[$bridges]" != "$(cat data/bridges.json 2>/dev/null)" ]; then
   docker compose up -d --no-deps --force-recreate sieve
   printf '%s' "[$bridges]" > data/bridges.json
 fi
+# Where Google sign-in returns web users (kept in sieve's database): the app at / of the web host.
+web_url=https://timecostmore.andpushkin.com
+if [ "$web_url" != "$(cat data/web_url 2>/dev/null)" ]; then
+  docker compose exec -T sieve sieve config set web_url "$web_url" >/dev/null
+  docker compose up -d --no-deps --force-recreate sieve
+  printf '%s' "$web_url" > data/web_url
+fi
 docker compose ps --format 'table {{.Service}}\t{{.Status}}'

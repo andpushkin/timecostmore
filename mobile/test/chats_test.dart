@@ -113,7 +113,7 @@ void main() {
     await tester.tap(fold);
     await tester.pumpAndSettle();
     expect(find.text('SALE'), findsOneWidget);
-    expect(find.text('AI: promo'), findsOneWidget);
+    expect(find.text('Hidden by AI: promo'), findsOneWidget);
     expect(tester.getTopLeft(find.text('second')).dy, lessThan(tester.getTopLeft(find.text('SALE')).dy), reason: 'in its place in time');
     expect(find.byKey(ChatScreen.composerKey), findsOneWidget, reason: 'the chat can be answered');
     await tester.tap(find.text('Always show this sender'));

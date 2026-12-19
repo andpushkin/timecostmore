@@ -7,6 +7,7 @@ import '../demo.dart';
 import '../models.dart';
 import '../platform.dart';
 import 'home_screen.dart';
+import 'palette.dart';
 import 'signin_screen.dart';
 
 class SieveApp extends StatefulWidget {
@@ -137,8 +138,8 @@ class _SieveAppState extends State<SieveApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Sieve',
-      theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
-      darkTheme: ThemeData(colorSchemeSeed: Colors.teal, brightness: Brightness.dark, useMaterial3: true),
+      theme: Palette.theme(Brightness.light),
+      darkTheme: Palette.theme(Brightness.dark),
       home: _loading
           ? const Scaffold(body: Center(child: CircularProgressIndicator()))
           : _controller == null
@@ -146,6 +147,7 @@ class _SieveAppState extends State<SieveApp> {
                   server: serverUrl(),
                   onSignedIn: _save,
                   initialError: _signInError,
+                  passwordLogin: passwordLogin(),
                   onDemo: _startDemo,
                 )
               : HomeScreen(
