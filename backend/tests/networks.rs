@@ -372,6 +372,25 @@ async fn a_video_shows_its_preview_picture_and_plays_in_full() {
 }
 
 #[tokio::test]
+async fn files_the_homeserver_stored_without_a_type_get_the_type_the_message_names() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    let id = bridged_message(&w, u.id, "!mom:hs");
+    {
+        let mut m = w.mx.lock().unwrap();
+        m.events.insert("$ev-!mom:hs".into(), json!({"msgtype": "m.video", "body": "clip.mp4", "url": "mxc://hs/vid",
+            "info": {"mimetype": "video/mp4", "thumbnail_url": "mxc://hs/vidthumb", "thumbnail_info": {"mimetype": "image/jpeg"}}}));
+        m.media.insert("hs/vid".into(), ("application/octet-stream".into(), b"MP4".to_vec()));
+        m.media.insert("hs/vidthumb".into(), ("application/octet-stream".into(), b"FRAME".to_vec()));
+    }
+    let (_, ct, _) = call_raw(&w.t.app, req("GET", &format!("/v1/messages/{id}/media"), Some(&u.token), None)).await;
+    assert_eq!(ct, "video/mp4");
+    let (_, ct, _) = call_raw(&w.t.app, req("GET", &format!("/v1/messages/{id}/media?thumb=1"), Some(&u.token), None)).await;
+    assert_eq!(ct, "image/jpeg");
+}
+
+#[tokio::test]
 async fn only_your_own_messages_with_an_attachment_have_media() {
     let w = world().await;
     let u = common::user(&w.t, "a@x.io", Policy::Allow).await;

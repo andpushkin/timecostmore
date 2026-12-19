@@ -332,6 +332,7 @@ pub struct Attachment {
     pub url: String,
     pub thumbnail: Option<String>,
     pub mimetype: Option<String>,
+    pub thumbnail_mimetype: Option<String>,
 }
 
 /// The attachment of an image, video, audio or file message (none for text, or for encrypted files, which
@@ -345,6 +346,7 @@ pub fn attachment(content: &Value) -> Option<Attachment> {
         url: mxc(&content["url"])?,
         thumbnail: mxc(&content["info"]["thumbnail_url"]),
         mimetype: content["info"]["mimetype"].as_str().map(str::to_owned),
+        thumbnail_mimetype: content["info"]["thumbnail_info"]["mimetype"].as_str().map(str::to_owned),
     })
 }
 

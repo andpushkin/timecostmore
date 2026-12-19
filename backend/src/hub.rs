@@ -105,19 +105,28 @@ impl Hub {
         let (http, hs) = (&self.http, self.homeserver.as_str());
         let content = matrix::event_content(http, hs, &token, room, event_id).await.map_err(SendError::Failed)?;
         let Some(a) = content.as_ref().and_then(matrix::attachment) else { return Ok(None) };
+        // Bridges often upload without a type; the message names it.
+        let typed = |file: Option<(String, Bytes)>, named: Option<&str>| {
+            file.map(|(ct, b)| match named {
+                Some(n) if ct.starts_with("application/octet-stream") => (n.to_owned(), b),
+                _ => (ct, b),
+            })
+        };
         if !thumb {
-            return matrix::download(http, hs, &token, &a.url, None).await.map_err(SendError::Failed);
+            let file = matrix::download(http, hs, &token, &a.url, None).await.map_err(SendError::Failed)?;
+            return Ok(typed(file, a.mimetype.as_deref()));
         }
         if let Some(t) = &a.thumbnail {
-            return matrix::download(http, hs, &token, t, None).await.map_err(SendError::Failed);
+            let file = matrix::download(http, hs, &token, t, None).await.map_err(SendError::Failed)?;
+            return Ok(typed(file, Some(a.thumbnail_mimetype.as_deref().unwrap_or("image/jpeg"))));
         }
         if !a.mimetype.as_deref().unwrap_or("image/").starts_with("image/") {
             return Ok(None);
         }
         // Pictures the homeserver can't scale (e.g. some GIFs) come whole.
         match matrix::download(http, hs, &token, &a.url, Some(THUMB_SIZE)).await.map_err(SendError::Failed)? {
-            Some(small) => Ok(Some(small)),
-            None => matrix::download(http, hs, &token, &a.url, None).await.map_err(SendError::Failed),
+            Some(small) => Ok(typed(Some(small), a.mimetype.as_deref())),
+            None => Ok(typed(matrix::download(http, hs, &token, &a.url, None).await.map_err(SendError::Failed)?, a.mimetype.as_deref())),
         }
     }
 
