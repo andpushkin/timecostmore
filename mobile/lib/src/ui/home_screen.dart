@@ -19,6 +19,7 @@ class HomeScreen extends StatefulWidget {
 
   static const instructionsKey = Key('ai-instructions');
   static const forwarderKey = Key('forwarder-token');
+  static const notificationsKey = Key('notifications');
   static const promptKey = Key('contact-prompt');
   static const contextKey = Key('ai-context');
 
@@ -530,6 +531,25 @@ class _SettingsTabState extends State<_SettingsTab> {
             child: const Text('Save'),
           ),
           const Divider(height: 48),
+          if (c.notifier.supported)
+            ListTile(
+              key: HomeScreen.notificationsKey,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(c.notifier.enabled ? Icons.notifications_active : Icons.notifications_off),
+              title: const Text('Notifications in this browser'),
+              subtitle: Text(c.notifier.enabled
+                  ? 'On while Sieve is open. Each chat sets what notifies (chat → ⚙).'
+                  : 'Off. Turn on to hear about urgent messages and summaries.'),
+              trailing: c.notifier.enabled
+                  ? null
+                  : TextButton(
+                      onPressed: () async {
+                        await c.notifier.enable();
+                        if (mounted) setState(() {});
+                      },
+                      child: const Text('Turn on'),
+                    ),
+            ),
           ListTile(
             key: HomeScreen.forwarderKey,
             contentPadding: EdgeInsets.zero,

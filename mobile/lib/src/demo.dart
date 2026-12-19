@@ -7,7 +7,9 @@ import 'package:http/testing.dart';
 
 /// Groups message JSON (any order) into conversation JSON like GET /v1/conversations: one per chat, the most
 /// recently active first. With [reads] ("network|chat_id" → last read id) the inbox counts unread messages.
-List<Map<String, dynamic>> conversationsOf(Iterable<Map<String, dynamic>> messages, Map<String, int>? reads) {
+/// `settings` and `digests` (by "network|chat_id"): each chat's settings and latest summary.
+List<Map<String, dynamic>> conversationsOf(Iterable<Map<String, dynamic>> messages, Map<String, int>? reads,
+    {Map<String, Map<String, dynamic>> settings = const {}, Map<String, Map<String, dynamic>> digests = const {}}) {
   final byChat = <String, List<Map<String, dynamic>>>{};
   for (final m in messages) {
     byChat.putIfAbsent('${m['network']}|${m['chat_id']}', () => []).add(m);
@@ -24,6 +26,10 @@ List<Map<String, dynamic>> conversationsOf(Iterable<Map<String, dynamic>> messag
           'last': ms.first,
           'count': ms.length,
           'unread': reads == null ? 0 : ms.where((m) => m['verdict'] == 'shown' && (m['id'] as int) > readUpTo).length,
+          'group': ms.any((m) => m['chat_name'] != null && m['chat_name'] != m['sender_name'] && m['verdict'] != 'sent'),
+          'digest_hours': settings[e.key]?['digest_hours'] ?? 0,
+          'notify': settings[e.key]?['notify'] ?? 'all',
+          'digest': digests[e.key],
         };
       }()
   ];
@@ -111,6 +117,7 @@ class DemoBackend {
   int _nextId = 1;
   final _messages = <Map<String, dynamic>>[];
   final _reads = <String, int>{};
+  final _chatSettings = <String, Map<String, dynamic>>{};
   final _rules = <Map<String, dynamic>>[];
   final _prompts = <Map<String, dynamic>>[];
   final _blocked = <String, int>{};
@@ -280,7 +287,12 @@ class DemoBackend {
       case 'GET /v1/conversations':
         final hiddenView = q['view'] == 'hidden';
         return _json(200,
-            conversationsOf(_messages.where((m) => hiddenView ? m['verdict'] == 'hidden' : m['verdict'] != 'hidden'), hiddenView ? null : _reads));
+            conversationsOf(_messages.where((m) => hiddenView ? m['verdict'] == 'hidden' : m['verdict'] != 'hidden'), hiddenView ? null : _reads,
+                settings: _chatSettings));
+      case 'PUT /v1/chat-settings':
+        final b = jsonDecode(text) as Map<String, dynamic>;
+        _chatSettings['${b['network']}|${b['chat_id']}'] = b;
+        return _empty(204);
       case 'POST /v1/conversations/read':
         final b = jsonDecode(text) as Map<String, dynamic>;
         final k = '${b['network']}|${b['chat_id']}';

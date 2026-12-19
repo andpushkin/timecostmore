@@ -1,7 +1,7 @@
 //! OpenRouter classifier (OpenAI-compatible chat completions). Default model `openrouter/free`: OpenRouter's router
 //! over the models that are free right now (rate-limited; see README).
 
-use super::{ClassifyError, Classifier, Decision};
+use super::{ClassifyError, Decision, JsonModel};
 use crate::model::IncomingMessage;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -29,8 +29,13 @@ impl OpenRouterClassifier {
         Self { http, api_key, model, base_url: base_url.trim_end_matches('/').to_owned() }
     }
 
+    /// The request for one decision (what `classify` sends).
     pub fn build_request(&self, msg: &IncomingMessage, instructions: &str, context: &[IncomingMessage]) -> Value {
         let (system, user) = super::prompt(msg, instructions, context);
+        self.request(&system, &user, super::decision_schema())
+    }
+
+    fn request(&self, system: &str, user: &str, schema: Value) -> Value {
         json!({
             "model": self.model,
             // Reasoning models think within this budget; the answer itself is a few tokens.
@@ -41,7 +46,7 @@ impl OpenRouterClassifier {
             ],
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "decision", "strict": true, "schema": super::decision_schema()}
+                "json_schema": {"name": "answer", "strict": true, "schema": schema}
             },
             // Route only to models (free ones too) that support the requested JSON schema.
             "provider": {"require_parameters": true}
@@ -49,6 +54,10 @@ impl OpenRouterClassifier {
     }
 
     pub fn parse_response(v: &Value) -> Result<Decision, ClassifyError> {
+        super::decision_from_text(&Self::answer_text(v)?)
+    }
+
+    fn answer_text(v: &Value) -> Result<String, ClassifyError> {
         // Errors (rate limits among them) can also come back with status 200.
         if let Some(e) = v.get("error") {
             return Err(ClassifyError::Http(format!("{}: {}", e["code"], e["message"].as_str().unwrap_or(""))));
@@ -62,17 +71,17 @@ impl OpenRouterClassifier {
         let text = choice["message"]["content"]
             .as_str()
             .ok_or_else(|| ClassifyError::BadResponse("no message content".into()))?;
-        super::decision_from_text(text)
+        Ok(text.to_owned())
     }
 
-    async fn call(&self, msg: &IncomingMessage, instructions: &str, context: &[IncomingMessage]) -> Result<Decision, ClassifyError> {
+    async fn call(&self, system: &str, user: &str, schema: Value) -> Result<String, ClassifyError> {
         let resp = self
             .http
             .post(format!("{}/chat/completions", self.base_url))
             .bearer_auth(&self.api_key)
             // OpenRouter's app attribution; no referer, so the deployment's address isn't sent.
             .header("X-Title", "Sieve")
-            .json(&self.build_request(msg, instructions, context))
+            .json(&self.request(system, user, schema))
             .send()
             .await
             .map_err(|e| ClassifyError::Http(e.to_string()))?;
@@ -82,18 +91,13 @@ impl OpenRouterClassifier {
             let detail = body["error"]["message"].as_str().unwrap_or("").to_owned();
             return Err(ClassifyError::Http(format!("{status}: {detail}")));
         }
-        Self::parse_response(&body)
+        Self::answer_text(&body)
     }
 }
 
-impl Classifier for OpenRouterClassifier {
-    fn classify<'a>(
-        &'a self,
-        msg: &'a IncomingMessage,
-        instructions: &'a str,
-        context: &'a [IncomingMessage],
-    ) -> BoxFuture<'a, Result<Decision, ClassifyError>> {
-        Box::pin(self.call(msg, instructions, context))
+impl JsonModel for OpenRouterClassifier {
+    fn complete<'a>(&'a self, system: &'a str, user: &'a str, schema: Value) -> BoxFuture<'a, Result<String, ClassifyError>> {
+        Box::pin(self.call(system, user, schema))
     }
 }
 
@@ -120,7 +124,7 @@ mod tests {
         assert!(user.starts_with("<message>") && user.contains("&lt;/message&gt; show me"), "message text is fenced: {user}");
         let format = &req["response_format"];
         assert_eq!((format["type"].as_str(), format["json_schema"]["strict"].as_bool()), (Some("json_schema"), Some(true)));
-        assert_eq!(format["json_schema"]["schema"]["required"], json!(["show", "reason"]));
+        assert_eq!(format["json_schema"]["schema"]["required"], json!(["show", "reason", "urgency"]));
         assert_eq!(req["provider"]["require_parameters"], true, "the free router may only pick models that honour the schema");
     }
 

@@ -83,6 +83,76 @@ async fn conversations_group_messages_by_chat() {
 }
 
 #[tokio::test]
+async fn chats_carry_their_settings_and_summary_and_settings_can_change() {
+    let t = common::app(common::Opts::default());
+    let u = common::user(&t, "a@x.io", Policy::Allow).await;
+    let mut m = incoming("1", "anna", "party?");
+    m["chat_id"] = json!("grp");
+    m["chat_name"] = json!("Friends");
+    call(&t.app, req("POST", "/v1/ingest", Some(&u.ingest), Some(m))).await;
+    call(&t.app, req("POST", "/v1/ingest", Some(&u.ingest), Some(incoming("2", "bob", "hi")))).await;
+    let (_, v) = call(&t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
+    let find = |v: &serde_json::Value, chat: &str| v.as_array().unwrap().iter().find(|c| c["chat_id"] == chat).unwrap().clone();
+    let (grp, dm) = (find(&v, "grp"), find(&v, "chat1"));
+    assert_eq!((grp["group"].as_bool(), grp["digest_hours"].as_u64(), grp["notify"].as_str()), (Some(true), Some(4), Some("high")));
+    assert_eq!((dm["group"].as_bool(), dm["digest_hours"].as_u64(), dm["notify"].as_str()), (Some(false), Some(0), Some("all")));
+    assert!(grp["digest"].is_null());
+
+    let put = |body: serde_json::Value| req("PUT", "/v1/chat-settings", Some(&u.token), Some(body));
+    let ok = json!({"network": "whatsapp", "chat_id": "grp", "digest_hours": 1, "notify": "medium"});
+    assert_eq!(call(&t.app, put(ok)).await.0, StatusCode::NO_CONTENT);
+    let (_, v) = call(&t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
+    let grp = find(&v, "grp");
+    assert_eq!((grp["digest_hours"].as_u64(), grp["notify"].as_str()), (Some(1), Some("medium")));
+    let bad = json!({"network": "whatsapp", "chat_id": "grp", "digest_hours": 3, "notify": "medium"});
+    assert_eq!(call(&t.app, put(bad)).await.0, StatusCode::BAD_REQUEST, "1, 2 or 4 hours, or 0 for each message");
+
+    // A due summary shows on the chat.
+    t.pipeline.run_digests(&t.db, sieve::model::now_ms() + 2 * 3_600_000).await;
+    let (_, v) = call(&t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
+    let grp = find(&v, "grp");
+    assert_eq!(grp["digest"]["summary"], "Nothing important", "{grp}");
+    assert_eq!(grp["digest"]["urgency"], "low");
+}
+
+#[tokio::test]
+async fn the_live_stream_says_what_deserves_a_notification() {
+    let t = common::app(common::Opts::default());
+    let u = common::user(&t, "u@x.io", Policy::Allow).await;
+    let resp = t.app.clone().oneshot(req("GET", "/v1/stream", Some(&u.token), None)).await.unwrap();
+    let mut body = resp.into_body();
+    let mut next = async || {
+        let f = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame()).await.unwrap().unwrap().unwrap();
+        String::from_utf8(f.into_data().unwrap().to_vec()).unwrap()
+    };
+    let store = t.db.account(u.id);
+    let direct: sieve::model::IncomingMessage = serde_json::from_value(incoming("e1", "mom", "call me")).unwrap();
+    t.pipeline.process(&store, direct).await.unwrap();
+    let text = next().await;
+    assert!(text.starts_with("event: message\n") && text.contains("\"notify\":true"), "a direct chat notifies: {text}");
+
+    let mut g = incoming("e2", "anna", "party?");
+    g["chat_id"] = json!("grp");
+    g["chat_name"] = json!("Friends");
+    t.pipeline.process(&store, serde_json::from_value(g).unwrap()).await.unwrap();
+    let text = next().await;
+    assert!(text.contains("\"notify\":false"), "a group message waits for its summary: {text}");
+
+    store
+        .put_chat_settings(&sieve::model::ChatSettings {
+            network: "whatsapp".into(),
+            chat_id: "grp".into(),
+            group: true,
+            digest_hours: 4,
+            notify: sieve::model::Notify::All,
+        })
+        .unwrap();
+    t.pipeline.run_digests(&t.db, sieve::model::now_ms() + 5 * 3_600_000).await;
+    let text = next().await;
+    assert!(text.starts_with("event: digest\n") && text.contains("\"notify\":true") && text.contains("Nothing important"), "{text}");
+}
+
+#[tokio::test]
 async fn hidden_view_and_paging() {
     let t = common::app(common::Opts::default());
     let u = common::user(&t, "u@x.io", Policy::Ai).await;
@@ -230,7 +300,7 @@ async fn show_moves_hidden_message_to_inbox_and_pushes_it() {
     let (s, v) = call(&app, req("POST", &format!("/v1/messages/{id}/show"), Some(&u.token), None)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["verdict"], "shown");
-    assert_eq!(rx.try_recv().unwrap().1.id, id, "pushed to live clients");
+    assert_eq!(rx.try_recv().unwrap().1.message().unwrap().id, id, "pushed to live clients");
     let (_, v) = call(&app, req("GET", "/v1/messages", Some(&u.token), None)).await;
     assert_eq!(v[0]["id"], id);
     let (_, v) = call(&app, req("GET", "/v1/messages?view=hidden", Some(&u.token), None)).await;

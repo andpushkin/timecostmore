@@ -42,6 +42,10 @@ pub fn default_prefixes() -> Vec<(String, String)> {
 pub struct NameCache {
     rooms: HashMap<String, String>,
     members: HashMap<(String, String), String>,
+    /// Room -> whether the bridge says it is a group (anything but a direct chat).
+    groups: HashMap<String, bool>,
+    /// Rooms whose state was fetched to learn their kind.
+    asked: std::collections::HashSet<String>,
 }
 
 pub fn network_for(sender: &str, prefixes: &[(String, String)]) -> String {
@@ -69,6 +73,10 @@ impl NameCache {
                 if let Some(n) = ev["content"]["displayname"].as_str().filter(|n| !n.is_empty()) {
                     self.members.insert((room.to_owned(), state_key.to_owned()), n.to_owned());
                 }
+            }
+            // mautrix bridges describe the portal; com.beeper.room_type is "dm" for a direct chat.
+            "m.bridge" | "uk.half-shot.bridge" if ev["content"].is_object() => {
+                self.groups.insert(room.to_owned(), ev["content"]["com.beeper.room_type"] != "dm");
             }
             _ => {}
         }
@@ -135,6 +143,11 @@ fn room_url(cfg: &MatrixConfig, room: &str, tail: &str) -> anyhow::Result<reqwes
 
 /// Fetches events older than `from` (newest first from the server) until an already-processed
 /// event, the start of the room, or BACKFILL_MAX. Returns them oldest first.
+async fn room_state(http: &reqwest::Client, cfg: &MatrixConfig, room: &str) -> anyhow::Result<Vec<Value>> {
+    let resp = http.get(room_url(cfg, room, "state")?).bearer_auth(&cfg.access_token).send().await?.error_for_status()?;
+    Ok(resp.json().await?)
+}
+
 pub async fn backfill(http: &reqwest::Client, cfg: &MatrixConfig, store: &Store, room: &str, from: &str) -> anyhow::Result<Vec<Value>> {
     let mut newest_first = Vec::new();
     let mut from = from.to_owned();
@@ -211,7 +224,20 @@ pub async fn handle_sync(
     }
 
     for (network, room) in bridged_rooms(&sync, &cfg.prefixes) {
-        store.note_chat(&network, &room, names_room(names, &sync, &room).as_deref())?;
+        let (name, mut group) = names_room(names, &sync, &room);
+        if group.is_none() && store.chat_kind(&network, &room)?.is_none() && names.asked.insert(room.clone()) {
+            // Rooms joined before sieve learned room kinds: their bridge state isn't in incremental syncs.
+            match room_state(http, cfg, &room).await {
+                Ok(events) => {
+                    for ev in &events {
+                        names.learn(&room, ev);
+                    }
+                    group = names.groups.get(&room).copied();
+                }
+                Err(e) => tracing::warn!(room = %room, error = %e, "could not read the room's state"),
+            }
+        }
+        store.note_chat(&network, &room, name.as_deref(), group)?;
     }
     let mut msgs = extract(&sync, &cfg.user_id, &cfg.prefixes, names);
     // History the bridge backfills on connecting (possibly days of it) is not imported: per network, only
@@ -253,13 +279,13 @@ pub fn bridged_rooms(sync: &Value, prefixes: &[(String, String)]) -> Vec<(String
     out
 }
 
-/// Room name as far as known after learning this sync's state.
-fn names_room(names: &mut NameCache, sync: &Value, room: &str) -> Option<String> {
+/// Room name, and whether it is a group, as far as known after learning this sync's state.
+fn names_room(names: &mut NameCache, sync: &Value, room: &str) -> (Option<String>, Option<bool>) {
     let r = &sync["rooms"]["join"][room];
     for ev in r["state"]["events"].as_array().into_iter().flatten().chain(r["timeline"]["events"].as_array().into_iter().flatten()) {
         names.learn(room, ev);
     }
-    names.rooms.get(room).cloned()
+    (names.rooms.get(room).cloned(), names.groups.get(room).copied())
 }
 
 /// The homeserver refused the access token (expired, logged out): sign in again.
@@ -648,6 +674,7 @@ mod tests {
         url: String,
         message_requests: Arc<std::sync::atomic::AtomicUsize>,
         joins: Arc<std::sync::Mutex<Vec<String>>>,
+        state_requests: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     /// Room "!gap:hs" history, newest first: from=p1 -> [$e3, $e2] end=p2; from=p2 -> [$e1], no end.
@@ -656,9 +683,24 @@ mod tests {
         use axum::routing::{get, post};
         let message_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mr = message_requests.clone();
         let j = joins.clone();
+        let sr = state_requests.clone();
         let app = axum::Router::new()
+            .route(
+                "/_matrix/client/v3/rooms/{room}/state",
+                get(move |Path(room): Path<String>| {
+                    let sr = sr.clone();
+                    async move {
+                        sr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(serde_json::json!([
+                            {"type": "m.room.create", "state_key": "", "content": {}},
+                            {"type": "m.bridge", "state_key": room, "content": {"com.beeper.room_type": "dm"}}
+                        ]))
+                    }
+                }),
+            )
             .route(
                 "/_matrix/client/v3/rooms/{room}/messages",
                 get(move |Path(room): Path<String>, Query(q): Query<HashMap<String, String>>| {
@@ -687,7 +729,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        FakeHs { url, message_requests, joins }
+        FakeHs { url, message_requests, joins, state_requests }
     }
 
     fn cfg(url: &str) -> MatrixConfig {
@@ -795,6 +837,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rooms_kind_is_asked_for_once_when_the_sync_did_not_say() {
+        let hs = fake_hs().await;
+        let store = Store::open_memory().unwrap();
+        let pipeline = pipeline_for(&store);
+        let sync = || serde_json::json!({"next_batch": "nb", "rooms": {"join": {"!old:hs": {"timeline": {"events": [
+            {"type": "m.room.name", "state_key": "", "sender": "@whatsappbot:hs", "content": {"name": "Mama"}},
+            {"type": "m.room.member", "state_key": "@whatsapp_1:hs", "sender": "@whatsapp_1:hs", "content": {"membership": "join", "displayname": "Mum"}},
+            wa_event("$k1", 1)]}}}}});
+        let mut names = NameCache::default();
+        handle_sync(&reqwest::Client::new(), &cfg(&hs.url), &store, &pipeline, &mut names, sync()).await.unwrap();
+        assert!(!store.is_group("whatsapp", "!old:hs").unwrap(), "named apart from its sender, but the bridge says direct");
+        handle_sync(&reqwest::Client::new(), &cfg(&hs.url), &store, &pipeline, &mut names, sync()).await.unwrap();
+        assert_eq!(hs.state_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn bridged_rooms_become_chats() {
         let store = Store::open_memory().unwrap();
         let pipeline = pipeline_for(&store);
@@ -803,8 +861,10 @@ mod tests {
         let sync = serde_json::json!({"next_batch": "nb", "rooms": {"join": {
             "!fam:hs": {"state": {"events": [
                 {"type": "m.room.name", "state_key": "", "sender": "@whatsappbot:hs", "content": {"name": "Family"}},
+                {"type": "m.bridge", "state_key": "x", "sender": "@whatsappbot:hs", "content": {"protocol": {"id": "whatsapp"}}},
                 member("@whatsapp_49:hs", "Mum"), member("@me:hs", "me")]}},
-            "!tg:hs": {"timeline": {"events": [member("@telegram_7:hs", "News channel")]}},
+            "!tg:hs": {"timeline": {"events": [member("@telegram_7:hs", "Ann"),
+                {"type": "uk.half-shot.bridge", "state_key": "y", "sender": "@telegrambot:hs", "content": {"com.beeper.room_type": "dm"}}]}},
             "!mgmt:hs": {"state": {"events": [member("@whatsappbot:hs", "WhatsApp bridge bot")]}},
             "!plain:hs": {"state": {"events": [member("@friend:matrix.org", "Friend")]}}
         }}});
@@ -816,6 +876,8 @@ mod tests {
             ("telegram".to_owned(), "!tg:hs".to_owned(), None),
             ("whatsapp".to_owned(), "!fam:hs".to_owned(), Some("Family".to_owned())),
         ], "only rooms with a bridged contact are chats");
+        assert!(store.is_group("whatsapp", "!fam:hs").unwrap(), "the bridge says it is not a direct chat");
+        assert!(!store.is_group("telegram", "!tg:hs").unwrap(), "the bridge says it is a direct chat");
     }
 
     #[tokio::test]

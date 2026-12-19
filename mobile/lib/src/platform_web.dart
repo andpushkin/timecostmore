@@ -1,6 +1,11 @@
 import 'package:fetch_client/fetch_client.dart';
 import 'package:http/http.dart' as http;
+import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
+
 import 'package:web/web.dart' as web;
+
+import 'notifier.dart';
 
 http.Client defaultHttpClient() => FetchClient(mode: RequestMode.cors);
 
@@ -36,3 +41,27 @@ Future<String?> googleSignIn(String startUrl, String verifier) async {
   if (verifier == null) return null;
   return (code: code, error: error, verifier: verifier);
 }
+
+/// Browser notifications (shown while the page is open, even in a background tab).
+class BrowserNotifier implements Notifier {
+  @override
+  bool get supported => web.window.has('Notification');
+
+  @override
+  bool get enabled => supported && web.Notification.permission == 'granted';
+
+  @override
+  Future<bool> enable() async {
+    if (!supported) return false;
+    final answer = await web.Notification.requestPermission().toDart;
+    return answer.toDart == 'granted';
+  }
+
+  @override
+  void show(String title, String body) {
+    if (!enabled) return;
+    web.Notification(title, web.NotificationOptions(body: body, icon: 'icons/Icon-192.png'));
+  }
+}
+
+Notifier defaultNotifier() => BrowserNotifier();

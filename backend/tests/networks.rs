@@ -253,8 +253,7 @@ fn bridged_message(w: &World, account: i64, chat: &str) -> i64 {
         verdict: sieve::model::Verdict::Shown,
         policy: Policy::Allow,
         ai_status: sieve::model::AiStatus::None,
-        ai_reason: None,
-    };
+        ai_reason: None, urgency: None };
     store.commit(&m, shown).unwrap();
     store.list_messages(sieve::model::Verdict::Shown, None, 1).unwrap()[0].id
 }

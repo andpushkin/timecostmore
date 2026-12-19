@@ -53,6 +53,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chats", get(list_chats))
         .route("/v1/rules", get(list_rules).put(put_rule).delete(delete_rule))
         .route("/v1/prompts", get(list_prompts).put(put_prompt))
+        .route("/v1/chat-settings", axum::routing::put(put_chat_settings))
         .route("/v1/settings", get(get_settings).put(put_settings))
         .route("/v1/admin/accounts", get(auth::admin_accounts))
         .route("/v1/admin/accounts/{id}/view", post(auth::admin_view))
@@ -238,16 +239,56 @@ async fn stream(State(s): State<AppState>, Extension(me): Extension<Session>) ->
             }
         }
     };
+    let store = me.store.clone();
     let events = BroadcastStream::new(s.pipeline.subscribe()).filter_map(move |r| {
         // A lagging client skips missed events; it can backfill via GET /v1/messages.
-        let (owner, m) = r.ok()?;
+        let (owner, ev) = r.ok()?;
         if owner != account {
             return None;
         }
-        Event::default().event("message").json_data(&m).ok().map(Ok)
+        live_event(&store, ev).map(Ok)
     });
     let events = futures::StreamExt::take_until(events, Box::pin(ended));
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+/// A live event as the client gets it, with `notify`: whether it deserves a notification under the
+/// chat's setting. A group message waiting for its summary doesn't; the summary may.
+fn live_event(store: &Store, ev: crate::pipeline::LiveEvent) -> Option<Event> {
+    use crate::pipeline::LiveEvent;
+    let (name, network, chat, urgency, notifiable, mut v) = match ev {
+        LiveEvent::Message(m) => (
+            "message",
+            m.msg.network.clone(),
+            m.msg.chat_id.clone(),
+            m.urgency,
+            m.verdict == Verdict::Shown && m.ai_status != AiStatus::Digest,
+            serde_json::to_value(&m).ok()?,
+        ),
+        LiveEvent::Digest(d) => ("digest", d.network.clone(), d.chat_id.clone(), Some(d.urgency), true, serde_json::to_value(&d).ok()?),
+    };
+    let notify = notifiable
+        && match store.chat_settings(&network, &chat) {
+            Ok(c) => c.notify.allows(urgency),
+            Err(e) => {
+                tracing::warn!(error = %e, "chat settings unavailable; not notifying");
+                false
+            }
+        };
+    v["notify"] = notify.into();
+    Event::default().event(name).json_data(&v).ok()
+}
+
+/// Sets how the AI treats one chat (each message, or a summary every 1, 2 or 4 hours) and when it notifies.
+async fn put_chat_settings(Extension(me): Extension<Session>, Json(c): Json<ChatSettings>) -> ApiResult<StatusCode> {
+    if !DIGEST_HOURS.contains(&c.digest_hours) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "digest_hours must be 0 (check each message), 1, 2 or 4".into()));
+    }
+    if c.network.is_empty() || c.chat_id.is_empty() || c.chat_id.len() > 512 || c.network.len() > 64 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "network and chat_id are required".into()));
+    }
+    me.store.put_chat_settings(&c)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_senders(Extension(me): Extension<Session>) -> ApiResult<Json<Vec<Sender>>> {

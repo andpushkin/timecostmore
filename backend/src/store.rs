@@ -94,6 +94,17 @@ CREATE TABLE IF NOT EXISTS prompts (
     PRIMARY KEY (account_id, scope, network, key)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chat_settings (
+    account_id INTEGER NOT NULL, network TEXT NOT NULL, chat_id TEXT NOT NULL,
+    digest_hours INTEGER NOT NULL, notify TEXT NOT NULL,
+    PRIMARY KEY (account_id, network, chat_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS digests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL, network TEXT NOT NULL, chat_id TEXT NOT NULL,
+    to_id INTEGER NOT NULL, summary TEXT NOT NULL, urgency TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS digests_chat ON digests (account_id, network, chat_id, id DESC);
 "#;
 
 const SETTINGS_KEY: &str = "settings";
@@ -122,6 +133,7 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
         ai_status: parse(11, r.get(11)?)?,
         ai_reason: r.get(12)?,
         received_at: r.get(13)?,
+        urgency: r.get::<_, Option<String>>(14)?.map(|u| parse(14, u)).transpose()?,
     })
 }
 
@@ -136,8 +148,9 @@ fn verdicts_of(view: Verdict) -> [&'static str; 2] {
     }
 }
 
-const MESSAGE_COLS: &str = "id, network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at";
+const MESSAGE_COLS: &str = "id, network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at, urgency";
 
+#[allow(clippy::too_many_arguments)]
 fn insert_message(
     conn: &Connection,
     account: i64,
@@ -146,14 +159,15 @@ fn insert_message(
     policy: Policy,
     ai_status: AiStatus,
     ai_reason: Option<&str>,
+    urgency: Option<Urgency>,
 ) -> anyhow::Result<StoredMessage> {
     let received_at = now_ms();
     conn.execute(
-        "INSERT INTO messages (account_id, network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        "INSERT INTO messages (account_id, network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at, urgency)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         rusqlite::params![
             account, m.network, m.external_id, m.chat_id, m.chat_name, m.sender_id, m.sender_name, m.text, m.sent_at,
-            verdict.as_str(), policy.as_str(), ai_status.as_str(), ai_reason, received_at
+            verdict.as_str(), policy.as_str(), ai_status.as_str(), ai_reason, received_at, urgency.map(|u| u.as_str())
         ],
     )?;
     Ok(StoredMessage {
@@ -164,6 +178,7 @@ fn insert_message(
         ai_status,
         ai_reason: ai_reason.map(str::to_owned),
         received_at,
+        urgency,
     })
 }
 
@@ -232,6 +247,11 @@ impl Db {
         // v2 -> v3: columns that CREATE TABLE IF NOT EXISTS doesn't add to existing tables.
         add_column(&conn, "accounts", "admin", "INTEGER NOT NULL DEFAULT 0")?;
         add_column(&conn, "sessions", "viewer_id", "INTEGER")?;
+        add_column(&conn, "messages", "urgency", "TEXT")?;
+        add_column(&conn, "chats", "kind", "TEXT")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_digest ON messages (ai_status, verdict, account_id, network, chat_id, id)",
+        )?;
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
@@ -257,6 +277,24 @@ impl Db {
             (format!("server:{key}"), value),
         )?;
         Ok(())
+    }
+
+    /// Chats (account, network, chat) whose summary is due at `now` (ms): their oldest message waiting
+    /// for one arrived at least the chat's interval ago (4 h unless set; a chat switched to checking each
+    /// message gets its leftovers summarized at once).
+    pub fn due_digests(&self, now: i64) -> anyhow::Result<Vec<(i64, String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.account_id, m.network, m.chat_id FROM messages m
+             LEFT JOIN chat_settings cs ON cs.account_id = m.account_id AND cs.network = m.network AND cs.chat_id = m.chat_id
+             WHERE m.ai_status = 'digest' AND m.verdict = 'shown'
+               AND m.id > (SELECT COALESCE(MAX(d.to_id), 0) FROM digests d
+                           WHERE d.account_id = m.account_id AND d.network = m.network AND d.chat_id = m.chat_id)
+             GROUP BY m.account_id, m.network, m.chat_id
+             HAVING MIN(m.received_at) + COALESCE(MAX(cs.digest_hours), 4) * 3600000 <= ?1",
+        )?;
+        let rows = stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Deletes hidden messages (of every account) received before `cutoff_ms`. Shown messages are kept.
@@ -313,10 +351,10 @@ impl Store {
                 touch_chat(&tx, self.account, &m.network, &m.chat_id, m.chat_name.as_deref(), 0)?;
                 Outcome::Blocked
             }
-            Commit::Message { verdict, policy, ai_status, ai_reason } => {
+            Commit::Message { verdict, policy, ai_status, ai_reason, urgency } => {
                 touch_sender(&tx, self.account, m, false)?;
                 touch_chat(&tx, self.account, &m.network, &m.chat_id, m.chat_name.as_deref(), 1)?;
-                Outcome::Stored(insert_message(&tx, self.account, m, verdict, policy, ai_status, ai_reason.as_deref())?)
+                Outcome::Stored(insert_message(&tx, self.account, m, verdict, policy, ai_status, ai_reason.as_deref(), urgency)?)
             }
         };
         tx.commit()?;
@@ -332,7 +370,7 @@ impl Store {
         ai_status: AiStatus,
         ai_reason: Option<&str>,
     ) -> anyhow::Result<StoredMessage> {
-        insert_message(&self.lock(), self.account, m, verdict, policy, ai_status, ai_reason)
+        insert_message(&self.lock(), self.account, m, verdict, policy, ai_status, ai_reason, None)
     }
 
     #[cfg(test)]
@@ -411,16 +449,150 @@ impl Store {
         ))?;
         let rows = stmt.query_map((self.account, verdicts[0], verdicts[1], limit), |r| {
             let last = row_to_message(r)?;
-            Ok(Conversation {
-                network: last.msg.network.clone(),
-                chat_id: last.msg.chat_id.clone(),
-                count: r.get(14)?,
-                chat_name: r.get(15)?,
-                unread: r.get(16)?,
-                last,
-            })
+            Ok((last, r.get(15)?, r.get(16)?, r.get(17)?))
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let rows: Vec<(StoredMessage, i64, Option<String>, i64)> = rows.collect::<Result<_, _>>()?;
+        drop(stmt);
+        drop(conn);
+        rows.into_iter()
+            .map(|(last, count, chat_name, unread)| {
+                let settings = self.chat_settings(&last.msg.network, &last.msg.chat_id)?;
+                Ok(Conversation {
+                    network: last.msg.network.clone(),
+                    chat_id: last.msg.chat_id.clone(),
+                    digest: self.latest_digest(&last.msg.network, &last.msg.chat_id)?,
+                    group: settings.group,
+                    digest_hours: settings.digest_hours,
+                    notify: settings.notify,
+                    chat_name,
+                    count,
+                    unread,
+                    last,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a chat is a group: as the bridge said, else guessed from its messages
+    /// (the chat is named apart from its sender, or two people wrote in it).
+    pub fn is_group(&self, network: &str, chat_id: &str) -> anyhow::Result<bool> {
+        Ok(self.chat_kind(network, chat_id)?.unwrap_or(self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3 AND sender_id <> ?4
+               AND chat_name IS NOT NULL AND chat_name <> COALESCE(sender_name, sender_id))
+             OR (SELECT COUNT(DISTINCT sender_id) FROM messages WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3 AND sender_id <> ?4) >= 2",
+            (self.account, network, chat_id, OWNER),
+            |r| r.get(0),
+        )?))
+    }
+
+    /// What the bridge said the chat is (true: a group), if it said.
+    pub fn chat_kind(&self, network: &str, chat_id: &str) -> anyhow::Result<Option<bool>> {
+        let kind: Option<Option<String>> = self
+            .lock()
+            .query_row("SELECT kind FROM chats WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3", (self.account, network, chat_id), |r| r.get(0))
+            .optional()?;
+        Ok(kind.flatten().map(|k| k == "group"))
+    }
+
+    /// The chat's settings: the owner's, else the defaults for its kind.
+    pub fn chat_settings(&self, network: &str, chat_id: &str) -> anyhow::Result<ChatSettings> {
+        self.chat_settings_hint(network, chat_id, false)
+    }
+
+    /// Like [`Store::chat_settings`], for a message about to be stored: `looks_group` says the message
+    /// itself looks like it is from a group (used unless the bridge said what the chat is).
+    pub fn chat_settings_hint(&self, network: &str, chat_id: &str, looks_group: bool) -> anyhow::Result<ChatSettings> {
+        let group = match self.chat_kind(network, chat_id)? {
+            Some(g) => g,
+            None => looks_group || self.is_group(network, chat_id)?,
+        };
+        let saved: Option<(u8, String)> = self
+            .lock()
+            .query_row(
+                "SELECT digest_hours, notify FROM chat_settings WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3",
+                (self.account, network, chat_id),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let mut s = ChatSettings::defaults(network, chat_id, group);
+        if let Some((hours, notify)) = saved {
+            s.digest_hours = hours;
+            s.notify = parse(1, notify)?;
+        }
+        Ok(s)
+    }
+
+    pub fn put_chat_settings(&self, s: &ChatSettings) -> anyhow::Result<()> {
+        self.lock().execute(
+            "INSERT INTO chat_settings (account_id, network, chat_id, digest_hours, notify) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (account_id, network, chat_id) DO UPDATE SET digest_hours = excluded.digest_hours, notify = excluded.notify",
+            (self.account, &s.network, &s.chat_id, s.digest_hours, s.notify.as_str()),
+        )?;
+        Ok(())
+    }
+
+    /// Messages of a chat still waiting for a summary: the newest `limit`, oldest first; how many older
+    /// ones were left out; and the id of the newest (0 if none).
+    pub fn digest_pending(&self, network: &str, chat_id: &str, limit: u32) -> anyhow::Result<(Vec<IncomingMessage>, usize, i64)> {
+        let conn = self.lock();
+        let after = "SELECT COALESCE(MAX(to_id), 0) FROM digests WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3";
+        let (total, last_id): (usize, i64) = conn.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM messages WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3
+                 AND ai_status = 'digest' AND verdict = 'shown' AND id > ({after})"
+            ),
+            (self.account, network, chat_id),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLS} FROM messages WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3
+             AND ai_status = 'digest' AND verdict = 'shown' AND id > ({after}) ORDER BY id DESC LIMIT ?4"
+        ))?;
+        let rows = stmt.query_map((self.account, network, chat_id, limit), row_to_message)?;
+        let mut msgs = rows.map(|r| r.map(|s| s.msg)).collect::<Result<Vec<_>, _>>()?;
+        msgs.reverse();
+        Ok((msgs.clone(), total - msgs.len(), last_id))
+    }
+
+    /// Stores a chat's summary covering its messages up to `to_id`.
+    pub fn record_digest(&self, network: &str, chat_id: &str, to_id: i64, s: &crate::classifier::Summary) -> anyhow::Result<Digest> {
+        let conn = self.lock();
+        let created_at = now_ms();
+        conn.execute(
+            "INSERT INTO digests (account_id, network, chat_id, to_id, summary, urgency, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (self.account, network, chat_id, to_id, &s.summary, s.urgency.as_str(), created_at),
+        )?;
+        Ok(Digest {
+            id: conn.last_insert_rowid(),
+            network: network.into(),
+            chat_id: chat_id.into(),
+            summary: s.summary.clone(),
+            urgency: s.urgency,
+            to_id,
+            created_at,
+        })
+    }
+
+    pub fn latest_digest(&self, network: &str, chat_id: &str) -> anyhow::Result<Option<Digest>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT id, network, chat_id, summary, urgency, to_id, created_at FROM digests
+                 WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3 ORDER BY id DESC LIMIT 1",
+                (self.account, network, chat_id),
+                |r| {
+                    Ok(Digest {
+                        id: r.get(0)?,
+                        network: r.get(1)?,
+                        chat_id: r.get(2)?,
+                        summary: r.get(3)?,
+                        urgency: parse(4, r.get(4)?)?,
+                        to_id: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// One chat's messages in `view`, newest first; the inbox includes what the owner sent.
@@ -471,7 +643,7 @@ impl Store {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute("INSERT OR IGNORE INTO seen (account_id, network, external_id) VALUES (?1, ?2, ?3)", (self.account, network, event_id))?;
-        let stored = insert_message(&tx, self.account, &m, Verdict::Sent, Policy::Allow, AiStatus::None, None)?;
+        let stored = insert_message(&tx, self.account, &m, Verdict::Sent, Policy::Allow, AiStatus::None, None, None)?;
         tx.commit()?;
         Ok(stored)
     }
@@ -496,8 +668,17 @@ impl Store {
     }
 
     /// Records a chat seen on a network (e.g. a bridged room), without counting a message.
-    pub fn note_chat(&self, network: &str, chat_id: &str, name: Option<&str>) -> anyhow::Result<()> {
-        touch_chat(&self.lock(), self.account, network, chat_id, name, 0)
+    /// `group`: what the network says the chat is, if it says.
+    pub fn note_chat(&self, network: &str, chat_id: &str, name: Option<&str>, group: Option<bool>) -> anyhow::Result<()> {
+        let conn = self.lock();
+        touch_chat(&conn, self.account, network, chat_id, name, 0)?;
+        if let Some(g) = group {
+            conn.execute(
+                "UPDATE chats SET kind = ?4 WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3",
+                (self.account, network, chat_id, if g { "group" } else { "direct" }),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn list_chats(&self) -> anyhow::Result<Vec<Chat>> {
@@ -652,6 +833,7 @@ pub(crate) fn msg(network: &str, ext: &str, chat: &str, sender: &str, text: &str
 
 #[cfg(test)]
 mod tests {
+    use crate::classifier::Summary;
 
     /// A database from before the super account (schema v2) gets the new columns; nobody becomes an admin.
     #[test]
@@ -687,7 +869,7 @@ mod tests {
     #[test]
     fn recent_messages_of_one_chat_oldest_first() {
         let s = Store::open_memory().unwrap();
-        let shown = || Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        let shown = || Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None, urgency: None };
         for (ext, chat, text) in [("1", "c", "one"), ("2", "other", "elsewhere"), ("3", "c", "two"), ("4", "c", "three")] {
             s.commit(&msg("whatsapp", ext, chat, "a", text), shown()).unwrap();
         }
@@ -719,7 +901,7 @@ mod tests {
         let s = Store::open_memory().unwrap();
         let m = msg("whatsapp", "e1", "c", "a", "hi");
         assert!(!s.is_seen("whatsapp", "e1").unwrap());
-        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None, urgency: None };
         assert!(matches!(s.commit(&m, c.clone()).unwrap(), Outcome::Stored(_)));
         assert!(s.is_seen("whatsapp", "e1").unwrap());
         assert!(!s.is_seen("telegram", "e1").unwrap(), "dedupe is per network");
@@ -737,7 +919,7 @@ mod tests {
         let s = Store::open_memory().unwrap();
         s.lock().execute_batch("DROP TABLE messages").unwrap();
         let m = msg("whatsapp", "e1", "c", "a", "hi");
-        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None, urgency: None };
         assert!(s.commit(&m, c).is_err());
         assert!(!s.is_seen("whatsapp", "e1").unwrap(), "retry must not be treated as duplicate");
         assert!(s.list_senders().unwrap().is_empty(), "sender count rolled back too");
@@ -766,7 +948,7 @@ mod tests {
     }
 
     fn put(s: &Store, ext: &str, chat: &str, text: &str, verdict: Verdict) -> i64 {
-        let c = Commit::Message { verdict, policy: Policy::Ai, ai_status: AiStatus::Ok, ai_reason: None };
+        let c = Commit::Message { verdict, policy: Policy::Ai, ai_status: AiStatus::Ok, ai_reason: None, urgency: None };
         match s.commit(&msg("whatsapp", ext, chat, "a", text), c).unwrap() {
             Outcome::Stored(m) => m.id,
             other => panic!("{other:?}"),
@@ -832,6 +1014,67 @@ mod tests {
         assert_eq!(s.list_messages(Verdict::Shown, None, 10).unwrap().len(), 1, "the flat inbox lists received messages");
     }
 
+    fn group_msg(ext: &str, chat: &str, sender: &str, text: &str) -> IncomingMessage {
+        IncomingMessage { chat_name: Some(format!("Group {chat}")), ..msg("whatsapp", ext, chat, sender, text) }
+    }
+
+    fn put_digest_pending(s: &Store, m: &IncomingMessage) -> i64 {
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Ai, ai_status: AiStatus::Digest, ai_reason: None, urgency: None };
+        match s.commit(m, c).unwrap() {
+            Outcome::Stored(m) => m.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn chats_settings_default_by_kind_and_can_be_set() {
+        let s = Store::open_memory().unwrap();
+        put(&s, "1", "dm", "hi", Verdict::Shown);
+        put_digest_pending(&s, &group_msg("2", "grp", "anna", "party?"));
+        assert!(!s.is_group("whatsapp", "dm").unwrap());
+        assert!(s.is_group("whatsapp", "grp").unwrap(), "the chat's name is not the sender's");
+        let dm = s.chat_settings("whatsapp", "dm").unwrap();
+        assert_eq!((dm.group, dm.digest_hours, dm.notify), (false, 0, Notify::All));
+        let grp = s.chat_settings("whatsapp", "grp").unwrap();
+        assert_eq!((grp.group, grp.digest_hours, grp.notify), (true, 4, Notify::High));
+
+        s.put_chat_settings(&ChatSettings { network: "whatsapp".into(), chat_id: "grp".into(), group: true, digest_hours: 1, notify: Notify::Never })
+            .unwrap();
+        let grp = s.chat_settings("whatsapp", "grp").unwrap();
+        assert_eq!((grp.digest_hours, grp.notify), (1, Notify::Never));
+        put(&s, "3", "two", "a", Verdict::Shown);
+        s.commit(&msg("whatsapp", "4", "two", "b", "b here"), Commit::Message {
+            verdict: Verdict::Shown, policy: Policy::Ai, ai_status: AiStatus::Ok, ai_reason: None, urgency: Some(Urgency::High),
+        }).unwrap();
+        assert!(s.is_group("whatsapp", "two").unwrap(), "two people wrote");
+        assert_eq!(s.chat_messages(Verdict::Shown, "whatsapp", "two", None, 1).unwrap()[0].urgency, Some(Urgency::High));
+    }
+
+    #[test]
+    fn digests_come_due_after_the_chats_interval_and_cover_what_is_pending() {
+        let db = Db::open_memory().unwrap();
+        let s = db.account(1);
+        let first = put_digest_pending(&s, &group_msg("1", "grp", "anna", "party?"));
+        let second = put_digest_pending(&s, &group_msg("2", "grp", "ben", "yes!"));
+        put(&s, "3", "dm", "not pending", Verdict::Shown);
+        let received = s.chat_messages(Verdict::Shown, "whatsapp", "grp", None, 10).unwrap().last().unwrap().received_at;
+        let hour = 3_600_000;
+        assert!(db.due_digests(received + 3 * hour).unwrap().is_empty(), "4 h by default");
+        assert_eq!(db.due_digests(received + 4 * hour).unwrap(), [(1, "whatsapp".to_owned(), "grp".to_owned())]);
+
+        let (pending, omitted, last_id) = s.digest_pending("whatsapp", "grp", 1).unwrap();
+        assert_eq!((pending.len(), pending[0].text.as_str(), omitted, last_id), (1, "yes!", 1, second));
+        let (all, _, _) = s.digest_pending("whatsapp", "grp", 10).unwrap();
+        assert_eq!(all.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["party?", "yes!"], "oldest first");
+        assert!(first < second);
+
+        let d = s.record_digest("whatsapp", "grp", last_id, &Summary { summary: "A party".into(), urgency: Urgency::Medium }).unwrap();
+        assert_eq!((d.summary.as_str(), d.urgency, d.to_id), ("A party", Urgency::Medium, second));
+        assert_eq!(s.latest_digest("whatsapp", "grp").unwrap(), Some(d));
+        assert!(db.due_digests(received + 9 * hour).unwrap().is_empty(), "nothing pending any more");
+        assert!(s.digest_pending("whatsapp", "grp", 10).unwrap().0.is_empty());
+    }
+
     #[test]
     fn messages_paged_newest_first() {
         let s = Store::open_memory().unwrap();
@@ -892,7 +1135,7 @@ mod tests {
     fn accounts_are_isolated() {
         let db = Db::open_memory().unwrap();
         let (a, b) = (db.account(1), db.account(2));
-        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None, urgency: None };
         let m = msg("whatsapp", "e1", "c", "alice", "hi");
         let Outcome::Stored(stored) = a.commit(&m, c.clone()).unwrap() else { panic!() };
         assert!(matches!(b.commit(&m, c).unwrap(), Outcome::Stored(_)), "same external id is new for another account");
@@ -909,7 +1152,7 @@ mod tests {
         assert_eq!(a.list_messages(Verdict::Shown, None, 50).unwrap().len(), 1);
         assert_eq!(b.list_messages(Verdict::Shown, None, 50).unwrap().len(), 1);
         assert_eq!(b.list_senders().unwrap().len(), 1);
-        a.note_chat("telegram", "!room", Some("Only A")).unwrap();
+        a.note_chat("telegram", "!room", Some("Only A"), None).unwrap();
         assert!(b.list_chats().unwrap().iter().all(|c| c.chat_id != "!room"));
         assert_ne!(a.list_messages(Verdict::Shown, None, 50).unwrap()[0].id, b.list_messages(Verdict::Shown, None, 50).unwrap()[0].id);
     }
@@ -917,11 +1160,11 @@ mod tests {
     #[test]
     fn chats_from_messages_and_names() {
         let s = Store::open_memory().unwrap();
-        s.note_chat("whatsapp", "!fam", Some("Family")).unwrap();
-        s.note_chat("whatsapp", "!fam", None).unwrap();
+        s.note_chat("whatsapp", "!fam", Some("Family"), Some(true)).unwrap();
+        s.note_chat("whatsapp", "!fam", None, None).unwrap();
         let mut m = msg("whatsapp", "e1", "!fam", "mum", "dinner?");
         m.chat_name = None;
-        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None };
+        let c = Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None, urgency: None };
         s.commit(&m, c.clone()).unwrap();
         let mut w = msg("telegram", "e2", "!work", "boss", "call me");
         w.chat_name = Some("Work".into());
@@ -932,6 +1175,10 @@ mod tests {
         assert_eq!((fam.name.as_deref(), fam.network.as_str(), fam.message_count), (Some("Family"), "whatsapp", 1), "name kept, message counted");
         let work = chats.iter().find(|c| c.chat_id == "!work").unwrap();
         assert_eq!((work.name.as_deref(), work.message_count), (Some("Work"), 1), "blocked messages are not counted");
+        assert!(s.is_group("whatsapp", "!fam").unwrap(), "the network said so");
+        assert!(s.is_group("telegram", "!work").unwrap(), "named apart from its sender");
+        s.note_chat("telegram", "!work", None, Some(false)).unwrap();
+        assert!(!s.is_group("telegram", "!work").unwrap(), "what the network says wins");
     }
 
     #[test]

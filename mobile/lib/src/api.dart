@@ -228,8 +228,11 @@ class SieveApi {
   Future<void> logoutNetwork(String network, String loginId) =>
       _send('DELETE', '/v1/networks/${_seg(network)}/logins/${_seg(loginId)}');
 
-  /// Newly shown messages as they arrive. Ends or throws when the connection drops.
-  Stream<StoredMessage> live() async* {
+  /// Sets how the AI treats one chat and when it notifies.
+  Future<void> putChatSettings(ChatSettings c) => _send('PUT', '/v1/chat-settings', body: c.toJson());
+
+  /// Messages and group summaries as they arrive. Ends or throws when the connection drops.
+  Stream<LiveEvent> live() async* {
     final req = http.Request('GET', _uri('/v1/stream'))
       ..headers['authorization'] = 'Bearer $token'
       ..headers['accept'] = 'text/event-stream';
@@ -239,9 +242,12 @@ class SieveApi {
       throw ApiException(resp.statusCode, 'unexpected status');
     }
     await for (final ev in parseSse(resp.stream.timeout(_streamIdleTimeout))) {
-      if (ev.event == 'message') {
-        yield StoredMessage.fromJson(jsonDecode(ev.data) as Map<String, dynamic>);
-      }
+      if (ev.event != 'message' && ev.event != 'digest') continue;
+      final j = jsonDecode(ev.data) as Map<String, dynamic>;
+      final notify = j['notify'] == true;
+      yield ev.event == 'message'
+          ? LiveEvent.message(StoredMessage.fromJson(j), notify: notify)
+          : LiveEvent.digest(Digest.fromJson(j), notify: notify);
     }
   }
 

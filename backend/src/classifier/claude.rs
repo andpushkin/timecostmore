@@ -1,6 +1,6 @@
 //! Claude Messages API classifier over raw HTTPS (no official Rust SDK).
 
-use super::{ClassifyError, Classifier, Decision};
+use super::{ClassifyError, Decision, JsonModel};
 use crate::model::IncomingMessage;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -17,7 +17,8 @@ pub struct ClaudeClassifier {
     base_url: String,
 }
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A summary of many messages takes longer than one decision.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ClaudeClassifier {
     pub fn new(api_key: String, model: String, base_url: String) -> Self {
@@ -33,8 +34,13 @@ impl ClaudeClassifier {
         !self.model.contains("haiku")
     }
 
+    /// The request for one decision (what `classify` sends).
     pub fn build_request(&self, msg: &IncomingMessage, instructions: &str, context: &[IncomingMessage]) -> Value {
         let (system, user) = super::prompt(msg, instructions, context);
+        self.request(&system, &user, super::decision_schema())
+    }
+
+    fn request(&self, system: &str, user: &str, schema: Value) -> Value {
         let mut req = json!({
             "model": self.model,
             // Thinking counts against max_tokens and can't be disabled on Opus 5.5; leave headroom.
@@ -43,7 +49,7 @@ impl ClaudeClassifier {
             "messages": [{"role": "user", "content": user}],
             "output_config": {
                 "effort": "low",
-                "format": {"type": "json_schema", "schema": super::decision_schema()}
+                "format": {"type": "json_schema", "schema": schema}
             }
         });
         if self.uses_fallbacks() {
@@ -53,6 +59,10 @@ impl ClaudeClassifier {
     }
 
     pub fn parse_response(v: &Value) -> Result<Decision, ClassifyError> {
+        super::decision_from_text(&Self::answer_text(v)?)
+    }
+
+    fn answer_text(v: &Value) -> Result<String, ClassifyError> {
         match v["stop_reason"].as_str() {
             Some("refusal") => return Err(ClassifyError::Refused),
             Some("end_turn") | Some("stop_sequence") => {}
@@ -63,16 +73,16 @@ impl ClaudeClassifier {
             .and_then(|blocks| blocks.iter().find(|b| b["type"] == "text"))
             .and_then(|b| b["text"].as_str())
             .ok_or_else(|| ClassifyError::BadResponse("no text block".into()))?;
-        super::decision_from_text(text)
+        Ok(text.to_owned())
     }
 
-    async fn call(&self, msg: &IncomingMessage, instructions: &str, context: &[IncomingMessage]) -> Result<Decision, ClassifyError> {
+    async fn call(&self, system: &str, user: &str, schema: Value) -> Result<String, ClassifyError> {
         let mut req = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", API_VERSION)
-            .json(&self.build_request(msg, instructions, context));
+            .json(&self.request(system, user, schema));
         if self.uses_fallbacks() {
             req = req.header("anthropic-beta", FALLBACK_BETA);
         }
@@ -83,13 +93,14 @@ impl ClaudeClassifier {
             let detail = body["error"]["message"].as_str().unwrap_or("").to_owned();
             return Err(ClassifyError::Http(format!("{status}: {detail}")));
         }
-        Self::parse_response(&body)
+        Self::answer_text(&body)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classifier::Classifier;
     use crate::store::msg;
 
     fn classifier(model: &str) -> ClaudeClassifier {
@@ -103,7 +114,7 @@ mod tests {
         assert_eq!(req["output_config"]["effort"], "low");
         assert_eq!(req["output_config"]["format"]["type"], "json_schema");
         let schema = &req["output_config"]["format"]["schema"];
-        assert_eq!(schema["required"], json!(["show", "reason"]));
+        assert_eq!(schema["required"], json!(["show", "reason", "urgency"]));
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(req["fallbacks"], "default");
         assert!(req.get("thinking").is_none(), "Opus 5.5 rejects disabled thinking; leave it unset");
@@ -139,7 +150,7 @@ mod tests {
     #[test]
     fn parse_ok() {
         let v = response("end_turn", json!([{"type": "text", "text": "{\"show\":false,\"reason\":\"promo\"}"}]));
-        assert_eq!(ClaudeClassifier::parse_response(&v).unwrap(), Decision { show: false, reason: "promo".into() });
+        assert_eq!(ClaudeClassifier::parse_response(&v).unwrap(), Decision { show: false, reason: "promo".into(), ..Default::default() });
     }
 
     #[test]
@@ -173,13 +184,8 @@ mod tests {
     }
 }
 
-impl Classifier for ClaudeClassifier {
-    fn classify<'a>(
-        &'a self,
-        msg: &'a IncomingMessage,
-        instructions: &'a str,
-        context: &'a [IncomingMessage],
-    ) -> BoxFuture<'a, Result<Decision, ClassifyError>> {
-        Box::pin(self.call(msg, instructions, context))
+impl JsonModel for ClaudeClassifier {
+    fn complete<'a>(&'a self, system: &'a str, user: &'a str, schema: Value) -> BoxFuture<'a, Result<String, ClassifyError>> {
+        Box::pin(self.call(system, user, schema))
     }
 }

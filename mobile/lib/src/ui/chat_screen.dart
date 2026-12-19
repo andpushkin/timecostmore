@@ -96,7 +96,16 @@ class ConversationTile extends StatelessWidget {
       leading: ChatAvatar(label: c.label, network: c.network),
       title: Text(c.label,
           maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: unread ? FontWeight.bold : FontWeight.w500)),
-      subtitle: Text(c.preview, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Row(children: [
+        if (c.digest != null && c.digest!.toId >= c.last.id) ...[
+          Icon(Icons.summarize_outlined, size: 16, color: _urgencyColor(theme, c.digest!.urgency)),
+          const SizedBox(width: 4),
+        ],
+        Expanded(
+          child: Text(c.digest != null && c.digest!.toId >= c.last.id ? c.digest!.summary : c.preview,
+              maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+      ]),
       trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
         Text(shortTime(c.last.sentTime),
             style: theme.textTheme.bodySmall?.copyWith(color: unread ? theme.colorScheme.primary : theme.colorScheme.outline)),
@@ -106,6 +115,131 @@ class ConversationTile extends StatelessWidget {
         else
           const SizedBox(height: 16),
       ]),
+    );
+  }
+}
+
+Color _urgencyColor(ThemeData theme, Urgency u) => switch (u) {
+      Urgency.high => theme.colorScheme.error,
+      Urgency.medium => theme.colorScheme.tertiary,
+      Urgency.low => theme.colorScheme.outline,
+    };
+
+String _ago(DateTime t) {
+  final d = DateTime.now().difference(t);
+  if (d.inMinutes < 1) return 'just now';
+  if (d.inHours < 1) return '${d.inMinutes} min ago';
+  if (d.inDays < 1) return '${d.inHours} h ago';
+  return shortTime(t);
+}
+
+/// The AI's latest summary of a group chat, pinned above its messages.
+class DigestCard extends StatelessWidget {
+  const DigestCard({super.key, required this.digest, required this.everyHours});
+
+  final Digest digest;
+
+  /// How often the chat is summarized (0: no longer).
+  final int everyHours;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = _urgencyColor(theme, digest.urgency);
+    final urgency = switch (digest.urgency) { Urgency.high => 'Urgent', Urgency.medium => 'Worth a look', Urgency.low => 'Nothing urgent' };
+    return Card(
+      margin: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Icon(Icons.summarize_outlined, size: 18, color: color),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text('AI summary · ${_ago(digest.createdTime)}${everyHours > 0 ? ' · every $everyHours h' : ''}',
+                  style: theme.textTheme.labelMedium),
+            ),
+            Text(urgency, style: theme.textTheme.labelMedium?.copyWith(color: color, fontWeight: FontWeight.w600)),
+          ]),
+          const SizedBox(height: 6),
+          Text(digest.summary),
+        ]),
+      ),
+    );
+  }
+}
+
+/// How the AI treats one chat and when it notifies; read-only in a view.
+class ChatSettingsSheet extends StatelessWidget {
+  const ChatSettingsSheet({super.key, required this.controller, required this.conversation});
+
+  final InboxController controller;
+  final Conversation conversation;
+
+  static Key digestKey(int hours) => Key('digest-$hours');
+  static Key notifyKey(NotifyLevel n) => Key('notify-${n.name}');
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final t = controller.thread;
+        final c = t != null && t.conversation.network == conversation.network && t.conversation.chatId == conversation.chatId
+            ? t.conversation
+            : conversation;
+        final locked = controller.readOnly;
+        Widget option(Key key, String title, String? subtitle, bool selected, VoidCallback onTap) => ListTile(
+              key: key,
+              dense: true,
+              enabled: !locked,
+              title: Text(title),
+              subtitle: subtitle == null ? null : Text(subtitle),
+              trailing: selected ? Icon(Icons.check, color: theme.colorScheme.primary) : null,
+              selected: selected,
+              onTap: selected ? null : onTap,
+            );
+        Widget heading(String s) => Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Text(s, style: theme.textTheme.titleSmall?.copyWith(color: theme.colorScheme.primary)),
+            );
+        return SafeArea(
+          child: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                child: Text(c.label, style: theme.textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+              if (locked)
+                const Padding(padding: EdgeInsets.fromLTRB(16, 4, 16, 0), child: Text('Read-only view: settings can’t be changed')),
+              heading('AI check'),
+              for (final h in digestHourChoices)
+                option(
+                  digestKey(h),
+                  h == 0 ? 'Check each message' : 'Summary every ${h == 1 ? 'hour' : '$h hours'}',
+                  h == 0
+                      ? 'The AI looks at every message as it arrives'
+                      : h == digestHourChoices.last
+                          ? 'Messages show at once; the AI sums them up (fewer AI calls)'
+                          : null,
+                  c.digestHours == h,
+                  () => controller.setChatSettings(c, digestHours: h),
+                ),
+              heading('Notify'),
+              for (final n in NotifyLevel.values)
+                option(notifyKey(n), n.label, null, c.notify == n, () => controller.setChatSettings(c, notify: n)),
+              if (c.digestHours > 0)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: Text('Messages waiting for a summary never notify on their own; the summary does, if urgent enough.',
+                      style: theme.textTheme.bodySmall),
+                ),
+              const SizedBox(height: 8),
+            ]),
+          ),
+        );
+      },
     );
   }
 }
@@ -171,6 +305,7 @@ class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.controller, required this.conversation, required this.view});
 
   static const composerKey = Key('chat-composer');
+  static const settingsKey = Key('chat-settings');
   static const sendKey = Key('chat-send');
 
   final InboxController controller;
@@ -235,7 +370,8 @@ class _ChatScreenState extends State<ChatScreen> {
             : null;
         final messages = t?.messages ?? const <StoredMessage>[];
         final label = t?.conversation.label ?? conv.label;
-        final group = messages.any((m) => !m.isOutgoing && m.senderLabel != label);
+        final current = t?.conversation ?? conv;
+        final group = (current.group ?? false) || messages.any((m) => !m.isOutgoing && m.senderLabel != label);
         final network = conv.network.isEmpty ? '' : conv.network[0].toUpperCase() + conv.network.substring(1);
         final extra = t != null && (t.hasOlder || t.loadingOlder) ? 1 : 0;
         return Scaffold(
@@ -247,13 +383,34 @@ class _ChatScreenState extends State<ChatScreen> {
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  Text(widget.view == Folder.hidden ? '$network · hidden by the AI filter' : network,
+                  Text(
+                      widget.view == Folder.hidden
+                          ? '$network · hidden by the AI filter'
+                          : current.digestHours > 0
+                              ? '$network · AI summary every ${current.digestHours} h'
+                              : network,
                       style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
                 ]),
               ),
             ]),
+            actions: [
+              if (widget.view == Folder.inbox)
+                IconButton(
+                  key: ChatScreen.settingsKey,
+                  tooltip: 'Chat settings',
+                  icon: const Icon(Icons.tune),
+                  onPressed: () => showModalBottomSheet<void>(
+                    context: context,
+                    isScrollControlled: true,
+                    showDragHandle: true,
+                    builder: (_) => ChatSettingsSheet(controller: c, conversation: current),
+                  ),
+                ),
+            ],
           ),
           body: Column(children: [
+            if (widget.view == Folder.inbox && current.digest != null)
+              DigestCard(digest: current.digest!, everyHours: current.digestHours),
             Expanded(
               child: t == null || (t.loading && messages.isEmpty)
                   ? const Center(child: CircularProgressIndicator())

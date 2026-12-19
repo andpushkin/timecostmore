@@ -202,6 +202,19 @@ async fn serve(db_path: &str, import: Option<&str>) -> anyhow::Result<()> {
         }
     });
 
+    // Group chats get a summary every 1, 2 or 4 hours instead of an AI call per message.
+    let (digest_db, digest_pipeline) = (db.clone(), pipeline.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        loop {
+            tick.tick().await;
+            let n = digest_pipeline.run_digests(&digest_db, now_ms()).await;
+            if n > 0 {
+                tracing::info!(summaries = n, "summarized group chats");
+            }
+        }
+    });
+
     let mut app = router(AppState { db, pipeline, auth, networks });
     match cfg.web_root.as_deref().map(std::path::Path::new) {
         Some(root) if root.join("index.html").is_file() => {

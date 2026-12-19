@@ -1,51 +1,127 @@
-//! dedupe → resolve policy → (classify) → persist → broadcast.
+//! dedupe → resolve policy → (classify, or wait for the chat's summary) → persist → broadcast.
+//! Also summarizes group chats when their summary is due ([`Pipeline::run_digests`]).
 
 use crate::classifier::Classifier;
 use crate::model::*;
-use crate::store::Store;
-use std::sync::Arc;
+use crate::store::{Db, Store};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 pub use crate::model::Outcome;
 
+/// What live clients are told about.
+#[derive(Debug, Clone)]
+pub enum LiveEvent {
+    /// A newly shown (or sent) message.
+    Message(StoredMessage),
+    /// A new summary of a group chat.
+    Digest(Digest),
+}
+
+impl LiveEvent {
+    pub fn message(&self) -> Option<&StoredMessage> {
+        match self {
+            LiveEvent::Message(m) => Some(m),
+            LiveEvent::Digest(_) => None,
+        }
+    }
+    pub fn digest(&self) -> Option<&Digest> {
+        match self {
+            LiveEvent::Digest(d) => Some(d),
+            LiveEvent::Message(_) => None,
+        }
+    }
+}
+
+/// How long to wait after a failed summary before trying that chat again.
+const DIGEST_RETRY_MS: i64 = 30 * 60_000;
+/// The most messages one summary reads (the newest; older ones are counted, not shown).
+const DIGEST_MAX_MESSAGES: u32 = 100;
+
 /// Shared by all accounts; each call names the account's [`Store`].
 pub struct Pipeline {
     classifier: Arc<dyn Classifier>,
-    tx: broadcast::Sender<(i64, StoredMessage)>,
+    tx: broadcast::Sender<(i64, LiveEvent)>,
+    /// Per (account, network, chat): when its last summary failed.
+    digest_failed: Mutex<HashMap<(i64, String, String), i64>>,
 }
 
 impl Pipeline {
     pub fn new(classifier: Arc<dyn Classifier>) -> Self {
         let (tx, _) = broadcast::channel(1024);
-        Self { classifier, tx }
+        Self { classifier, tx, digest_failed: Mutex::default() }
     }
 
-    /// Live feed of newly *shown* messages of every account, tagged with the account id.
-    /// Consumers must filter by account.
-    pub fn subscribe(&self) -> broadcast::Receiver<(i64, StoredMessage)> {
+    /// Live feed of every account's events, tagged with the account id. Consumers must filter by account.
+    pub fn subscribe(&self) -> broadcast::Receiver<(i64, LiveEvent)> {
         self.tx.subscribe()
     }
 
-    /// The account overrides the AI: show a hidden message and push it to live clients.
     /// Pushes a message to the account's live streams (e.g. a reply it just sent).
     pub fn publish(&self, account: i64, m: &StoredMessage) {
-        let _ = self.tx.send((account, m.clone()));
+        let _ = self.tx.send((account, LiveEvent::Message(m.clone())));
     }
 
+    /// The account overrides the AI: show a hidden message and push it to live clients.
     pub fn show(&self, store: &Store, id: i64) -> anyhow::Result<Option<StoredMessage>> {
         let m = store.show_message(id)?;
         if let Some(m) = &m {
-            let _ = self.tx.send((store.account_id(), m.clone()));
+            self.publish(store.account_id(), m);
         }
         Ok(m)
     }
 
+    /// Summarizes every chat whose summary is due at `now` (ms); returns how many were made.
+    /// A chat whose summary failed is tried again after [`DIGEST_RETRY_MS`].
+    pub async fn run_digests(&self, db: &Db, now: i64) -> usize {
+        let due = match db.due_digests(now) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!(error = %e, "could not list due summaries");
+                return 0;
+            }
+        };
+        let mut made = 0;
+        for (account, network, chat) in due {
+            let key = (account, network.clone(), chat.clone());
+            if self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|t| now - t < DIGEST_RETRY_MS) {
+                continue;
+            }
+            match self.digest_one(&db.account(account), &network, &chat).await {
+                Ok(Some(d)) => {
+                    made += 1;
+                    self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                    let _ = self.tx.send((account, LiveEvent::Digest(d)));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(account, network = %network, error = %e, "summary failed; will retry");
+                    self.digest_failed.lock().unwrap_or_else(|e| e.into_inner()).insert(key, now);
+                }
+            }
+        }
+        made
+    }
+
+    async fn digest_one(&self, store: &Store, network: &str, chat: &str) -> anyhow::Result<Option<Digest>> {
+        let (msgs, omitted, last_id) = store.digest_pending(network, chat, DIGEST_MAX_MESSAGES)?;
+        let Some(newest) = msgs.last() else { return Ok(None) };
+        let label = newest.chat_name.clone().unwrap_or_else(|| chat.to_owned());
+        let instructions = self.instructions(store, network, chat, None, &store.settings()?)?;
+        let summary = self.classifier.summarize(&label, &msgs, omitted, &instructions).await?;
+        Ok(Some(store.record_digest(network, chat, last_id, &summary)?))
+    }
+
     /// The account's prompt, then this chat's, then this sender's (most specific last).
-    fn instructions(&self, store: &Store, m: &IncomingMessage, settings: &Settings) -> anyhow::Result<String> {
+    fn instructions(&self, store: &Store, network: &str, chat: &str, sender: Option<&str>, settings: &Settings) -> anyhow::Result<String> {
         let mut out = settings.ai_instructions.trim().to_owned();
         let sections = [
-            ("For this chat", store.prompt(Scope::Chat, &m.network, &m.chat_id)?),
-            ("For this sender", store.prompt(Scope::Sender, &m.network, &m.sender_id)?),
+            ("For this chat", store.prompt(Scope::Chat, network, chat)?),
+            ("For this sender", match sender {
+                Some(s) => store.prompt(Scope::Sender, network, s)?,
+                None => None,
+            }),
         ];
         for (title, prompt) in sections {
             if let Some(p) = prompt {
@@ -81,24 +157,32 @@ impl Pipeline {
             settings.default_policy,
         );
 
+        // A chat the AI summarizes now and then: shown at once, judged in its summary (block rules still apply).
+        let digest = policy != Policy::Block && store.chat_settings_hint(&m.network, &m.chat_id, looks_like_group(&m))?.digest_hours > 0;
         let context = match policy {
-            Policy::Ai => store.recent_in_chat(&m.network, &m.chat_id, settings.ai_context)?,
+            Policy::Ai if !digest => store.recent_in_chat(&m.network, &m.chat_id, settings.ai_context)?,
             _ => Vec::new(),
         };
         let commit = match policy {
             Policy::Block => Commit::Blocked,
-            Policy::Allow => Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::None, ai_reason: None },
-            Policy::Ai => match self.classifier.classify(&m, &self.instructions(store, &m, &settings)?, &context).await {
+            _ if digest => Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::Digest, ai_reason: None, urgency: None },
+            Policy::Allow => Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::None, ai_reason: None, urgency: None },
+            Policy::Ai => match self
+                .classifier
+                .classify(&m, &self.instructions(store, &m.network, &m.chat_id, Some(&m.sender_id), &settings)?, &context)
+                .await
+            {
                 Ok(d) => Commit::Message {
                     verdict: if d.show { Verdict::Shown } else { Verdict::Hidden },
                     policy,
                     ai_status: AiStatus::Ok,
                     ai_reason: Some(d.reason),
+                    urgency: Some(d.urgency),
                 },
                 Err(e) => {
                     // Fail open: never lose a message because the AI is unavailable.
                     tracing::warn!(error = %e, network = %m.network, "AI classify failed; showing message");
-                    Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::Unavailable, ai_reason: None }
+                    Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::Unavailable, ai_reason: None, urgency: None }
                 }
             },
         };
@@ -106,8 +190,7 @@ impl Pipeline {
         let out = store.commit(&m, commit)?;
         if let Outcome::Stored(stored) = &out {
             if stored.verdict == Verdict::Shown {
-                // No subscribers is fine.
-                let _ = self.tx.send((store.account_id(), stored.clone()));
+                self.publish(store.account_id(), stored);
             }
         }
         Ok(out)
@@ -117,7 +200,7 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classifier::{ClassifyError, Decision, Fixed};
+    use crate::classifier::{ClassifyError, Decision, Fixed, Summary};
     use crate::store::msg;
 
     fn setup(default: Policy, result: Result<Decision, ClassifyError>) -> (Store, Arc<Fixed>, Pipeline) {
@@ -129,7 +212,7 @@ mod tests {
     }
 
     fn hide() -> Result<Decision, ClassifyError> {
-        Ok(Decision { show: false, reason: "newsletter".into() })
+        Ok(Decision { show: false, reason: "newsletter".into(), ..Default::default() })
     }
 
     #[tokio::test]
@@ -140,7 +223,7 @@ mod tests {
         let Outcome::Stored(m) = out else { panic!("expected stored, got {out:?}") };
         assert_eq!((m.verdict, m.policy, m.ai_status), (Verdict::Shown, Policy::Allow, AiStatus::None));
         assert_eq!(ai.calls(), 0);
-        assert_eq!(rx.try_recv().unwrap().1.id, m.id);
+        assert_eq!(rx.try_recv().unwrap().1.message().unwrap().id, m.id);
         assert_eq!(store.list_senders().unwrap()[0].message_count, 1);
     }
 
@@ -154,6 +237,78 @@ mod tests {
         assert_eq!(store.list_senders().unwrap()[0].blocked_count, 1);
         assert_eq!(ai.calls(), 0);
         assert!(rx.try_recv().is_err());
+    }
+
+    fn group(ext: &str, sender: &str, text: &str) -> IncomingMessage {
+        IncomingMessage { chat_name: Some("Family".into()), ..msg("whatsapp", ext, "fam", sender, text) }
+    }
+
+    #[tokio::test]
+    async fn group_chats_wait_for_a_summary_instead_of_the_ai() {
+        let (store, ai, p) = setup(Policy::Ai, hide());
+        let Outcome::Stored(m) = p.process(&store, group("e1", "anna", "party on Saturday?")).await.unwrap() else { panic!() };
+        assert_eq!((m.verdict, m.ai_status), (Verdict::Shown, AiStatus::Digest), "shown now, summarized later");
+        assert_eq!(ai.calls(), 0);
+
+        // The owner can ask for each message to be checked instead.
+        let mut s = store.chat_settings("whatsapp", "fam").unwrap();
+        s.digest_hours = 0;
+        store.put_chat_settings(&s).unwrap();
+        let Outcome::Stored(m) = p.process(&store, group("e2", "anna", "BIG SALE")).await.unwrap() else { panic!() };
+        assert_eq!((m.verdict, m.ai_status), (Verdict::Hidden, AiStatus::Ok));
+        assert_eq!(ai.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn blocked_senders_stay_blocked_in_groups() {
+        let (store, _, p) = setup(Policy::Block, hide());
+        assert_eq!(p.process(&store, group("e1", "anna", "hi")).await.unwrap(), Outcome::Blocked);
+    }
+
+    #[tokio::test]
+    async fn the_ais_urgency_is_kept() {
+        let (store, _, p) = setup(Policy::Ai, Ok(Decision { show: true, reason: "asks me".into(), urgency: Urgency::High }));
+        let Outcome::Stored(m) = p.process(&store, msg("whatsapp", "e1", "c", "mom", "call me now")).await.unwrap() else { panic!() };
+        assert_eq!(m.urgency, Some(Urgency::High));
+    }
+
+    #[tokio::test]
+    async fn due_group_chats_are_summarized_once_and_pushed() {
+        let db = crate::store::Db::open_memory().unwrap();
+        let store = db.account(1);
+        store.put_settings(&Settings { ai_instructions: "only urgent".into(), ..Settings::default() }).unwrap();
+        let ai = Arc::new(Fixed::new(hide()).with_summary(Ok(Summary { summary: "Party Saturday".into(), urgency: Urgency::High })));
+        let p = Pipeline::new(ai.clone());
+        p.process(&store, group("e1", "anna", "party on Saturday?")).await.unwrap();
+        p.process(&store, group("e2", "ben", "count me in")).await.unwrap();
+        let mut rx = p.subscribe();
+
+        assert_eq!(p.run_digests(&db, now_ms()).await, 0, "not due yet");
+        let later = now_ms() + 5 * 3_600_000;
+        assert_eq!(p.run_digests(&db, later).await, 1);
+        assert_eq!(ai.summaries(), 1);
+        assert!(ai.instructions().unwrap().contains("only urgent"), "the owner's instructions apply");
+        let d = store.latest_digest("whatsapp", "fam").unwrap().unwrap();
+        assert_eq!((d.summary.as_str(), d.urgency), ("Party Saturday", Urgency::High));
+        let (owner, ev) = rx.try_recv().unwrap();
+        assert_eq!((owner, ev.digest().unwrap().id), (1, d.id));
+        assert_eq!(p.run_digests(&db, later).await, 0, "nothing new to summarize");
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_is_retried_later_not_at_once() {
+        let db = crate::store::Db::open_memory().unwrap();
+        let store = db.account(1);
+        let ai = Arc::new(Fixed::new(hide()).with_summary(Err(ClassifyError::Http("429".into()))));
+        let p = Pipeline::new(ai.clone());
+        p.process(&store, group("e1", "anna", "party?")).await.unwrap();
+        let later = now_ms() + 5 * 3_600_000;
+        assert_eq!(p.run_digests(&db, later).await, 0);
+        assert_eq!(p.run_digests(&db, later + 60_000).await, 0);
+        assert_eq!(ai.summaries(), 1, "waits before trying again");
+        p.run_digests(&db, later + 31 * 60_000).await;
+        assert_eq!(ai.summaries(), 2);
+        assert!(store.latest_digest("whatsapp", "fam").unwrap().is_none());
     }
 
     #[tokio::test]
@@ -172,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn ai_show() {
-        let (store, _, p) = setup(Policy::Ai, Ok(Decision { show: true, reason: "asks a question".into() }));
+        let (store, _, p) = setup(Policy::Ai, Ok(Decision { show: true, reason: "asks a question".into(), ..Default::default() }));
         let Outcome::Stored(m) = p.process(&store, msg("whatsapp", "e1", "c", "boss", "call me")).await.unwrap() else {
             panic!()
         };
@@ -202,7 +357,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_ai_sees_the_chats_latest_messages() {
-        let (store, ai, p) = setup(Policy::Ai, Ok(Decision { show: true, reason: "ok".into() }));
+        let (store, ai, p) = setup(Policy::Ai, Ok(Decision { show: true, reason: "ok".into(), ..Default::default() }));
         for (ext, chat, text) in [("1", "c", "one"), ("2", "c", "two"), ("3", "other", "elsewhere"), ("4", "c", "three"), ("5", "c", "four")] {
             p.process(&store, msg("whatsapp", ext, chat, "mom", text)).await.unwrap();
         }
@@ -222,7 +377,7 @@ mod tests {
             panic!()
         };
         assert_eq!((m.verdict, m.ai_status), (Verdict::Shown, AiStatus::Unavailable));
-        assert_eq!(rx.try_recv().unwrap().1.id, m.id);
+        assert_eq!(rx.try_recv().unwrap().1.message().unwrap().id, m.id);
     }
 
     #[tokio::test]
@@ -242,8 +397,11 @@ mod tests {
             let d = self.0;
             Box::pin(async move {
                 tokio::time::sleep(d).await;
-                Ok(Decision { show: true, reason: "ok".into() })
+                Ok(Decision { show: true, reason: "ok".into(), ..Default::default() })
             })
+        }
+        fn summarize<'a>(&'a self, _: &'a str, _: &'a [IncomingMessage], _: usize, _: &'a str) -> futures::future::BoxFuture<'a, Result<Summary, ClassifyError>> {
+            Box::pin(async { Ok(Summary::default()) })
         }
     }
 
@@ -316,7 +474,7 @@ mod tests {
         let mut rx = p.subscribe();
         p.process(&b, msg("whatsapp", "e1", "c", "x", "hi")).await.unwrap();
         let (acct, m) = rx.try_recv().unwrap();
-        assert_eq!((acct, m.msg.text.as_str()), (8, "hi"));
+        assert_eq!((acct, m.message().unwrap().msg.text.as_str()), (8, "hi"));
         let Outcome::Stored(hidden) = p.process(&a, msg("whatsapp", "e2", "c", "x", "yo")).await.unwrap() else { panic!() };
         rx.try_recv().unwrap();
         assert!(p.show(&b, hidden.id).unwrap().is_none(), "B cannot show A's message");

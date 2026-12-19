@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 
 import 'api.dart';
 import 'models.dart';
+import 'notifier.dart';
+import 'platform.dart';
 
 /// Inserts [m] keeping the list sorted by id, newest first; ignores duplicates.
 List<StoredMessage> mergeNewest(List<StoredMessage> list, StoredMessage m) {
@@ -33,7 +35,10 @@ class ChatThread {
 
 /// App state: chats in the inbox and hidden folder, the open chat, contacts with their policies, and settings.
 class InboxController extends ChangeNotifier {
-  InboxController(this.api);
+  InboxController(this.api, {Notifier? notifier}) : notifier = notifier ?? defaultNotifier();
+
+  /// Shows what the server says deserves a notification (each chat's "Notify" setting).
+  final Notifier notifier;
 
   /// Messages per request; a shorter page means the chat has nothing older.
   static const pageSize = 50;
@@ -351,14 +356,67 @@ class InboxController extends ChangeNotifier {
     _notify();
   }
 
+  /// Sets how the AI treats [c] (each message, or a summary every 1, 2 or 4 hours) and when it notifies.
+  Future<void> setChatSettings(Conversation c, {int? digestHours, NotifyLevel? notify}) async {
+    final next = c.copyWith(digestHours: digestHours, notify: notify);
+    var ok = false;
+    await _guard(() async {
+      await api.putChatSettings(next.settings);
+      ok = true;
+    });
+    if (ok) {
+      _replaceChat(c.network, c.chatId, (x) => x.copyWith(digestHours: next.digestHours, notify: next.notify));
+    }
+    _notify();
+  }
+
+  /// Applies [change] to the chat wherever it is listed, and to the open chat.
+  void _replaceChat(String network, String chatId, Conversation Function(Conversation) change) {
+    bool same(Conversation x) => x.network == network && x.chatId == chatId;
+    inboxChats = [for (final x in inboxChats) same(x) ? change(x) : x];
+    hiddenChats = [for (final x in hiddenChats) same(x) ? change(x) : x];
+    final t = thread;
+    if (t != null && same(t.conversation)) t.conversation = change(t.conversation);
+  }
+
+  Conversation? _chatOf(String network, String chatId) {
+    for (final c in [...inboxChats, ...hiddenChats]) {
+      if (c.network == network && c.chatId == chatId) return c;
+    }
+    return null;
+  }
+
+  /// A live event: a message (its chat moves up) or a group's summary (shown on the chat); either may notify.
+  Future<void> _event(LiveEvent e) async {
+    final m = e.message;
+    final d = e.digest;
+    if (m != null) {
+      await _arrived(m);
+    } else if (d != null) {
+      _replaceChat(d.network, d.chatId, (x) => x.copyWith(digest: d));
+    }
+    if (!e.notify || readOnly || !notifier.enabled) return;
+    final network = m?.network ?? d!.network;
+    final chatId = m?.chatId ?? d!.chatId;
+    final t = thread;
+    if (m != null && t != null && t.holds(m)) return; // already on screen
+    final label = _chatOf(network, chatId)?.label ?? m?.chatName ?? m?.senderLabel ?? chatId;
+    if (m != null) {
+      final group = _chatOf(network, chatId)?.isGroup ?? false;
+      notifier.show(label, group ? '${m.senderLabel}: ${m.text}' : m.text);
+    } else {
+      notifier.show('$label: summary', d!.summary);
+    }
+  }
+
   /// Listens to the live stream until it ends or fails (errors propagate to the caller).
   Future<void> runLiveOnce() async {
     live = true;
     _notify();
     try {
-      await for (final m in api.live()) {
+      await for (final e in api.live()) {
         if (_disposed) break;
-        await _arrived(m);
+        await _event(e);
         _notify();
       }
     } finally {

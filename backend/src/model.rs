@@ -44,6 +44,81 @@ pub struct Conversation {
     pub count: i64,
     /// Received messages newer than the last one read (always 0 for the hidden folder).
     pub unread: i64,
+    /// A group or channel (more than one other person writes), not a direct chat.
+    pub group: bool,
+    /// 0: the AI checks each message; 1, 2 or 4: it summarizes the chat that often instead.
+    pub digest_hours: u8,
+    pub notify: Notify,
+    /// The latest summary, if any.
+    pub digest: Option<Digest>,
+}
+
+/// How pressing something is, as the AI judges it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Urgency {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+/// When a chat may notify: every message, from an urgency level up, or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    All,
+    Medium,
+    High,
+    Never,
+}
+
+impl Notify {
+    /// Whether something of this urgency notifies. Messages the AI didn't rate count as medium.
+    pub fn allows(self, urgency: Option<Urgency>) -> bool {
+        let u = urgency.unwrap_or(Urgency::Medium);
+        match self {
+            Notify::All => true,
+            Notify::Medium => u >= Urgency::Medium,
+            Notify::High => u == Urgency::High,
+            Notify::Never => false,
+        }
+    }
+}
+
+/// How the AI treats one chat, and when it may notify. Defaults depend on whether it is a group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSettings {
+    pub network: String,
+    pub chat_id: String,
+    /// Set by the server (ignored when saving).
+    #[serde(default)]
+    pub group: bool,
+    /// 0: check each message; 1, 2 or 4: summarize that often.
+    pub digest_hours: u8,
+    pub notify: Notify,
+}
+
+pub const DIGEST_HOURS: [u8; 4] = [0, 1, 2, 4];
+
+impl ChatSettings {
+    pub fn defaults(network: &str, chat_id: &str, group: bool) -> Self {
+        let (digest_hours, notify) = if group { (4, Notify::High) } else { (0, Notify::All) };
+        Self { network: network.into(), chat_id: chat_id.into(), group, digest_hours, notify }
+    }
+}
+
+/// The AI's summary of a stretch of a group chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Digest {
+    pub id: i64,
+    pub network: String,
+    pub chat_id: String,
+    pub summary: String,
+    pub urgency: Urgency,
+    /// The newest message it covers.
+    pub to_id: i64,
+    pub created_at: i64,
 }
 
 /// Final placement of a stored message.
@@ -63,6 +138,8 @@ pub enum AiStatus {
     None,
     Ok,
     Unavailable,
+    /// In a chat the AI summarizes now and then instead of checking each message.
+    Digest,
 }
 
 macro_rules! str_enum {
@@ -87,7 +164,9 @@ macro_rules! str_enum {
 str_enum!(Policy { Allow => "allow", Ai => "ai", Block => "block" });
 str_enum!(Scope { Sender => "sender", Chat => "chat" });
 str_enum!(Verdict { Shown => "shown", Hidden => "hidden", Sent => "sent" });
-str_enum!(AiStatus { None => "none", Ok => "ok", Unavailable => "unavailable" });
+str_enum!(AiStatus { None => "none", Ok => "ok", Unavailable => "unavailable", Digest => "digest" });
+str_enum!(Urgency { Low => "low", Medium => "medium", High => "high" });
+str_enum!(Notify { All => "all", Medium => "medium", High => "high", Never => "never" });
 
 /// A message as produced by any connector, before filtering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +218,8 @@ pub struct StoredMessage {
     pub ai_reason: Option<String>,
     /// Unix epoch milliseconds.
     pub received_at: i64,
+    /// How pressing the AI found it (none when the AI didn't decide).
+    pub urgency: Option<Urgency>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,7 +276,7 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Commit {
     Blocked,
-    Message { verdict: Verdict, policy: Policy, ai_status: AiStatus, ai_reason: Option<String> },
+    Message { verdict: Verdict, policy: Policy, ai_status: AiStatus, ai_reason: Option<String>, urgency: Option<Urgency> },
 }
 
 pub fn now_ms() -> i64 {
@@ -203,4 +284,34 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// A guess from one message: the chat has a name of its own, not its sender's, so it is a group.
+pub fn looks_like_group(m: &IncomingMessage) -> bool {
+    m.chat_name.as_deref().is_some_and(|c| c != m.sender_name.as_deref().unwrap_or(&m.sender_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_named_apart_from_its_sender_looks_like_a_group() {
+        let m = |chat: Option<&str>, sender: Option<&str>| IncomingMessage {
+            network: "w".into(), external_id: "e".into(), chat_id: "c".into(), chat_name: chat.map(Into::into),
+            sender_id: "s".into(), sender_name: sender.map(Into::into), text: "t".into(), sent_at: 0,
+        };
+        assert!(looks_like_group(&m(Some("Family"), Some("Mum"))));
+        assert!(!looks_like_group(&m(Some("Mum"), Some("Mum"))));
+        assert!(!looks_like_group(&m(None, Some("Mum"))));
+        assert!(!looks_like_group(&m(Some("s"), None)));
+    }
+
+    #[test]
+    fn notify_levels() {
+        assert!(Notify::All.allows(Some(Urgency::Low)));
+        assert!(!Notify::Medium.allows(Some(Urgency::Low)) && Notify::Medium.allows(None));
+        assert!(Notify::High.allows(Some(Urgency::High)) && !Notify::High.allows(None));
+        assert!(!Notify::Never.allows(Some(Urgency::High)));
+    }
 }

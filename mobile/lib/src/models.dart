@@ -7,6 +7,103 @@ enum Scope { sender, chat }
 
 enum Folder { inbox, hidden }
 
+/// How pressing something is, as the AI judges it.
+enum Urgency { low, medium, high }
+
+/// When a chat may notify: every message, from an urgency up, or never.
+enum NotifyLevel {
+  all('Every message'),
+  medium('Medium and high urgency'),
+  high('High urgency only'),
+  never('Never');
+
+  const NotifyLevel(this.label);
+  final String label;
+
+  /// Whether something of [urgency] notifies; unrated messages count as medium.
+  bool allows(Urgency? urgency) {
+    final u = urgency ?? Urgency.medium;
+    return switch (this) {
+      NotifyLevel.all => true,
+      NotifyLevel.medium => u.index >= Urgency.medium.index,
+      NotifyLevel.high => u == Urgency.high,
+      NotifyLevel.never => false,
+    };
+  }
+}
+
+/// How often a chat is summarized instead of checking each message (0 = check each message).
+const digestHourChoices = [0, 1, 2, 4];
+
+Urgency? _urgency(Object? v) => v is String ? Urgency.values.asNameMap()[v] : null;
+
+/// The AI's summary of a stretch of a group chat.
+class Digest {
+  const Digest({
+    required this.id,
+    required this.network,
+    required this.chatId,
+    required this.summary,
+    required this.urgency,
+    required this.toId,
+    required this.createdAt,
+  });
+
+  final int id;
+  final String network;
+  final String chatId;
+  final String summary;
+  final Urgency urgency;
+
+  /// The newest message it covers.
+  final int toId;
+  final int createdAt;
+
+  DateTime get createdTime => DateTime.fromMillisecondsSinceEpoch(createdAt);
+
+  factory Digest.fromJson(Map<String, dynamic> j) => Digest(
+        id: j['id'] as int,
+        network: j['network'] as String,
+        chatId: j['chat_id'] as String,
+        summary: j['summary'] as String,
+        urgency: _urgency(j['urgency']) ?? Urgency.low,
+        toId: j['to_id'] as int,
+        createdAt: j['created_at'] as int,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'network': network,
+        'chat_id': chatId,
+        'summary': summary,
+        'urgency': urgency.name,
+        'to_id': toId,
+        'created_at': createdAt,
+      };
+}
+
+/// How the AI treats one chat and when it notifies.
+class ChatSettings {
+  const ChatSettings({required this.network, required this.chatId, required this.digestHours, required this.notify});
+
+  final String network;
+  final String chatId;
+  final int digestHours;
+  final NotifyLevel notify;
+
+  Map<String, dynamic> toJson() => {'network': network, 'chat_id': chatId, 'digest_hours': digestHours, 'notify': notify.name};
+}
+
+/// Something pushed on the live stream: a message or a group summary, and whether it deserves a notification.
+class LiveEvent {
+  const LiveEvent.message(StoredMessage this.message, {this.notify = false}) : digest = null;
+  const LiveEvent.digest(Digest this.digest, {this.notify = false}) : message = null;
+
+  final StoredMessage? message;
+  final Digest? digest;
+  final bool notify;
+}
+
 class StoredMessage {
   const StoredMessage({
     required this.id,
@@ -23,6 +120,7 @@ class StoredMessage {
     required this.aiStatus,
     this.aiReason,
     required this.receivedAt,
+    this.urgency,
   });
 
   final int id;
@@ -39,6 +137,12 @@ class StoredMessage {
   final String aiStatus;
   final String? aiReason;
   final int receivedAt;
+
+  /// How pressing the AI found it (only messages the AI checked).
+  final Urgency? urgency;
+
+  /// In a group chat summarized every few hours: shown at once, covered by the next summary.
+  bool get awaitsSummary => aiStatus == 'digest';
 
   String get senderLabel => senderName ?? senderId;
 
@@ -66,6 +170,7 @@ class StoredMessage {
         aiStatus: j['ai_status'] as String,
         aiReason: j['ai_reason'] as String?,
         receivedAt: j['received_at'] as int,
+        urgency: _urgency(j['urgency']),
       );
 
   StoredMessage withVerdict(String v) => StoredMessage(
@@ -83,6 +188,7 @@ class StoredMessage {
         aiStatus: aiStatus,
         aiReason: aiReason,
         receivedAt: receivedAt,
+        urgency: urgency,
       );
 }
 
@@ -183,6 +289,10 @@ class Conversation {
     required this.last,
     required this.count,
     required this.unread,
+    this.group,
+    this.digestHours = 0,
+    this.notify = NotifyLevel.all,
+    this.digest,
   });
 
   final String network;
@@ -192,10 +302,22 @@ class Conversation {
   final int count;
   final int unread;
 
+  /// What the server says (from the bridge, or guessed); null from an older server.
+  final bool? group;
+
+  /// 0: the AI checks each message; 1, 2 or 4: it summarizes the chat that often instead.
+  final int digestHours;
+  final NotifyLevel notify;
+
+  /// The latest summary, if any.
+  final Digest? digest;
+
   String get label => chatName ?? last.chatName ?? last.senderLabel;
 
   /// A group or channel: messages come from people other than the chat itself.
-  bool get isGroup => label != last.senderLabel && !last.isOutgoing;
+  bool get isGroup => group ?? (label != last.senderLabel && !last.isOutgoing);
+
+  ChatSettings get settings => ChatSettings(network: network, chatId: chatId, digestHours: digestHours, notify: notify);
 
   /// The latest message as a one-liner: "You: …" for mine, "Name: …" in groups.
   String get preview {
@@ -214,15 +336,31 @@ class Conversation {
         last: StoredMessage.fromJson(j['last'] as Map<String, dynamic>),
         count: j['count'] as int,
         unread: j['unread'] as int,
+        group: j['group'] as bool?,
+        digestHours: (j['digest_hours'] as int?) ?? 0,
+        notify: NotifyLevel.values.asNameMap()[j['notify']] ?? NotifyLevel.all,
+        digest: j['digest'] == null ? null : Digest.fromJson(j['digest'] as Map<String, dynamic>),
       );
 
-  Conversation copyWith({StoredMessage? last, int? count, int? unread}) => Conversation(
+  Conversation copyWith({
+    StoredMessage? last,
+    int? count,
+    int? unread,
+    int? digestHours,
+    NotifyLevel? notify,
+    Digest? digest,
+  }) =>
+      Conversation(
         network: network,
         chatId: chatId,
         chatName: chatName,
         last: last ?? this.last,
         count: count ?? this.count,
         unread: unread ?? this.unread,
+        group: group,
+        digestHours: digestHours ?? this.digestHours,
+        notify: notify ?? this.notify,
+        digest: digest ?? this.digest,
       );
 }
 

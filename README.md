@@ -17,6 +17,13 @@ per person or per chat/channel what happens to its messages. Each account sees o
 Policy precedence: **sender rule → chat rule → default policy** (default `ai`). If the AI is unreachable or
 refuses, the message is **shown** (`ai_status: "unavailable"`), so nothing important is lost.
 
+**Group chats** aren't checked message by message: their messages show at once, and every 4 hours (or 1 or 2,
+set per chat) the AI writes a short summary of what was said and rates its urgency. A chat can be switched back to
+checking each message. Every chat also has a **notify** level: every message, medium and high urgency, high only, or
+never (defaults: direct chats every message, groups high only). Messages waiting for a summary never notify on their
+own. Whether a chat is a group comes from the bridge (`com.beeper.room_type`), else from its messages.
+Notifications show in the web app while it is open (browser notifications); the phone apps need push (roadmap).
+
 Design and research: [`docs/superpowers/specs/2026-12-18-sieve-message-filter-design.md`](docs/superpowers/specs/2026-12-18-sieve-message-filter-design.md).
 
 ## How messages get in
@@ -271,11 +278,12 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `POST /v1/ingest-token` | new forwarder token (the old one stops working) |
 | `GET /v1/messages?view=inbox\|hidden&before=<id>&limit=50` | newest first; page with `before` = last id |
 | `POST /v1/messages/{id}/show` | move a hidden message to the inbox (overrides the AI) |
-| `GET /v1/conversations?view=inbox\|hidden` | chats, most recently active first: `{"network","chat_id","chat_name","last":<message>,"count","unread"}` |
+| `GET /v1/conversations?view=inbox\|hidden` | chats, most recently active first: `{"network","chat_id","chat_name","last":<message>,"count","unread","group","digest_hours","notify","digest"}`; `digest` is the latest summary `{"summary","urgency":"low\|medium\|high","to_id","created_at"}` or null |
+| `PUT /v1/chat-settings` | `{"network","chat_id","digest_hours":0\|1\|2\|4,"notify":"all\|medium\|high\|never"}`; `digest_hours` 0 = the AI checks each message |
 | `GET /v1/messages?network=…&chat_id=…` | one chat's messages (with `view`, `before`, `limit`); the inbox includes your replies (`"verdict":"sent"`) |
 | `POST /v1/conversations/read` | `{"network","chat_id","last_id"}`: read up to that message |
 | `POST /v1/messages/{id}/reply` | `{"text":"On my way"}`: answer in the message's chat, as you; 200 with the stored reply when sent, 400 for a message not from a connected account or empty/over 4000 characters, 503 while still connecting |
-| `GET /v1/stream` | Server-Sent Events: `event: message`, data = message JSON (shown ones only) |
+| `GET /v1/stream` | Server-Sent Events: `event: message` (message JSON) and `event: digest` (a new summary); each has `"notify"`: whether it deserves a notification under the chat's setting |
 | `GET /v1/senders`, `GET /v1/chats` | everyone and every chat seen, so you can assign policies |
 | `GET/PUT/DELETE /v1/rules` | `{"scope":"sender"\|"chat","network":"whatsapp","key":"<sender_id or chat_id>","policy":"allow"\|"ai"\|"block"}` |
 | `GET/PUT /v1/settings` | `{"default_policy":"ai","ai_instructions":"Only show things that need my action today","ai_context":3}`; `ai_context` (0–10, default 3) is how many earlier messages of the chat the AI sees |
@@ -289,7 +297,8 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 
 ## AI provider and cost
 
-Only messages from `ai`-policy senders go to the AI. `[ai] provider = "auto"` (the default) uses Claude when
+Only messages from `ai`-policy senders go to the AI, and group chats only once per summary (at most every hour per
+chat), which keeps the free tier's daily limit for direct messages. `[ai] provider = "auto"` (the default) uses Claude when
 `ANTHROPIC_API_KEY` is set, otherwise OpenRouter when `OPENROUTER_API_KEY` is set, otherwise no AI (those messages
 are shown, marked "AI filter unavailable"). `provider = "anthropic"` or `"openrouter"` picks one.
 
@@ -303,8 +312,8 @@ are shown, marked "AI filter unavailable"). `provider = "anthropic"` or `"openro
 
 ## Roadmap
 
-Push notifications (UnifiedPush/ntfy or FCM), native Rust connectors (`whatsapp-rust`, `grammers`) as a no-bridge
-option, E2EE Matrix rooms, media, replying, and conversation context for the AI.
+Push notifications to the phone apps (FCM or UnifiedPush/ntfy), native Rust connectors (`whatsapp-rust`, `grammers`)
+as a no-bridge option, E2EE Matrix rooms, media.
 
 ## License
 

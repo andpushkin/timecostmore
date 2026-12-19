@@ -40,7 +40,7 @@ pub const PUBLIC_URL: &str = "https://sieve.test";
 
 pub fn app(opts: Opts) -> TestApp {
     let db = Db::open_memory().unwrap();
-    let ai = Arc::new(Fixed::new(Ok(Decision { show: false, reason: "promo".into() })));
+    let ai = Arc::new(Fixed::new(Ok(Decision { show: false, reason: "promo".into(), ..Default::default() })));
     let pipeline = Arc::new(Pipeline::new(ai));
     let google = opts.google.map(|(id, token_url)| {
         GoogleAuth::new(id, "google-secret".into(), "https://accounts.google.test/auth".into(), token_url, PUBLIC_URL)

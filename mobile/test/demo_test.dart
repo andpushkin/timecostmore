@@ -50,7 +50,7 @@ void main() {
 
   test('live stream keeps delivering new shown messages', () async {
     final before = (await api.messages()).first.id;
-    final got = await api.live().take(2).toList().timeout(const Duration(seconds: 5));
+    final got = [for (final e in await api.live().take(2).toList().timeout(const Duration(seconds: 5))) e.message!];
     expect(got.every((m) => m.id > before), isTrue);
     expect(got.every((m) => !m.isHidden), isTrue);
   });

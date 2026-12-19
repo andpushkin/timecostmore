@@ -3,6 +3,7 @@ import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
+import 'notifier.dart';
 
 http.Client defaultHttpClient() => http.Client();
 
@@ -32,3 +33,6 @@ Future<String?> googleSignIn(String startUrl, String verifier) async {
 
 /// Only the web app comes back from Google through a page load.
 ({String? code, String? error, String verifier})? pendingAuthResult() => null;
+
+/// The phone apps get notifications through push from the server (not yet); none from the app itself.
+Notifier defaultNotifier() => const NoNotifier();

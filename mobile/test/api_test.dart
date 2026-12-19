@@ -56,7 +56,7 @@ void main() {
         'event: message\ndata: ${jsonEncode(messageJson(7, text: 'live!'))}\n\n'
         'event: other\ndata: {}\n\n'
         'event: message\ndata: ${jsonEncode(messageJson(8))}\n\n';
-    final got = await api.live().toList();
+    final got = [for (final e in await api.live().toList()) e.message!];
     expect(got.map((m) => m.id), [7, 8]);
     expect(got.first.text, 'live!');
     expect(backend.requests.single.headers['accept'], 'text/event-stream');

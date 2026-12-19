@@ -45,6 +45,10 @@ class FakeBackend {
   /// Read up to, per "network|chat_id" (POST /v1/conversations/read).
   final reads = <String, int>{};
 
+  /// Per "network|chat_id": settings saved (PUT /v1/chat-settings) and the latest summary.
+  final chatSettings = <String, Map<String, dynamic>>{};
+  final digests = <String, Map<String, dynamic>>{};
+
   /// A server from before contact prompts: /v1/prompts is 404.
   bool noPrompts = false;
   Map<String, dynamic> settings = {'default_policy': 'ai', 'ai_instructions': ''};
@@ -195,7 +199,13 @@ class FakeBackend {
                     .toList());
           case 'GET /v1/conversations':
             final hiddenView = req.url.queryParameters['view'] == 'hidden';
-            return _json(200, conversationsOf(hiddenView ? hidden : inbox, hiddenView ? null : reads));
+            return _json(200,
+                conversationsOf(hiddenView ? hidden : inbox, hiddenView ? null : reads, settings: chatSettings, digests: digests));
+          case 'PUT /v1/chat-settings':
+            final b = jsonDecode(body) as Map<String, dynamic>;
+            if (readOnly) return _json(403, {'error': 'Read-only'});
+            chatSettings['${b['network']}|${b['chat_id']}'] = b;
+            return http.StreamedResponse(const Stream.empty(), 204);
           case 'POST /v1/conversations/read':
             final b = jsonDecode(body) as Map<String, dynamic>;
             final k = '${b['network']}|${b['chat_id']}';
