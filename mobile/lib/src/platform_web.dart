@@ -5,6 +5,7 @@ import 'dart:js_interop_unsafe';
 
 import 'package:web/web.dart' as web;
 
+import 'models.dart';
 import 'notifier.dart';
 import 'push.dart';
 
@@ -44,6 +45,19 @@ Future<String?> googleSignIn(String startUrl, String verifier) async {
   web.window.sessionStorage.removeItem(_verifierKey);
   if (verifier == null) return null;
   return (code: code, error: error, verifier: verifier);
+}
+
+/// Opens a video or file in a new tab (or, if the browser blocks that, downloads it as [name]).
+Future<bool> openMedia(MediaBytes m, String name) async {
+  final blob = web.Blob([m.bytes.toJS].toJS, web.BlobPropertyBag(type: m.type));
+  final url = web.URL.createObjectURL(blob);
+  if (web.window.open(url, '_blank') == null) {
+    final a = web.HTMLAnchorElement()
+      ..href = url
+      ..download = name;
+    a.click();
+  }
+  return true;
 }
 
 /// Browser notifications (shown while the page is open, even in a background tab).

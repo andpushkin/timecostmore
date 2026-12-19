@@ -488,6 +488,7 @@ class _ContactsTabState extends State<_ContactsTab> {
 
     Widget card({
       required Key key,
+      required String network,
       required String title,
       required String subtitle,
       required Policy? current,
@@ -502,8 +503,26 @@ class _ContactsTabState extends State<_ContactsTab> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(title, style: theme.textTheme.titleMedium),
-            Text(subtitle, style: theme.textTheme.bodySmall),
+            Row(
+              children: [
+                ChatAvatar(label: title, network: network, radius: 18),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title, style: theme.textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      Row(
+                        children: [
+                          NetworkTag(network),
+                          Flexible(child: Text(' · $subtitle', style: theme.textTheme.bodySmall)),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
             const SizedBox(height: 8),
             PolicyPicker(current: current, defaultName: defaultName, onChanged: onChanged),
             if (prompt != null)
@@ -546,8 +565,9 @@ class _ContactsTabState extends State<_ContactsTab> {
                 final chat = c.chats[i];
                 return card(
                   key: Key('chat-${chat.chatId}'),
+                  network: chat.network,
                   title: chat.label,
-                  subtitle: '${chat.network} · ${chat.messageCount} messages',
+                  subtitle: '${chat.messageCount} messages',
                   current: c.policyForChat(chat),
                   onChanged: c.readOnly ? null : (p) => c.setChatPolicy(chat, p),
                   prompt: c.promptFor(Scope.chat, chat.network, chat.chatId),
@@ -564,8 +584,9 @@ class _ContactsTabState extends State<_ContactsTab> {
                 final s = c.senders[i];
                 return card(
                   key: Key('sender-${s.network}-${s.senderId}'),
+                  network: s.network,
                   title: s.label,
-                  subtitle: '${s.network} · ${s.messageCount} messages · ${s.blockedCount} blocked',
+                  subtitle: '${s.messageCount} messages · ${s.blockedCount} blocked',
                   current: c.policyFor(s),
                   onChanged: c.readOnly ? null : (p) => c.setSenderPolicy(s, p),
                   prompt: c.promptFor(Scope.sender, s.network, s.senderId),

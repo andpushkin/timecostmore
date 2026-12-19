@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../controller.dart';
 import '../models.dart';
 import '../timeline.dart';
+import '../platform.dart' as platform;
 import 'palette.dart';
 
 String _two(int n) => n.toString().padLeft(2, '0');
@@ -18,6 +19,43 @@ String networkName(String network) => switch (network) {
   '' => '',
   _ => network[0].toUpperCase() + network.substring(1),
 };
+
+/// A network's own colour (darkened enough to read as text on white).
+Color networkColor(String network) => switch (network) {
+  'whatsapp' => const Color(0xFF1DAA61),
+  'telegram' => const Color(0xFF2AABEE),
+  _ => const Color(0xFF8696A0),
+};
+
+IconData networkIcon(String network) => switch (network) {
+  'whatsapp' => Icons.call,
+  'telegram' => Icons.telegram,
+  _ => Icons.forum,
+};
+
+/// Where a chat or contact comes from: the network's mark and name, in its colour.
+class NetworkTag extends StatelessWidget {
+  const NetworkTag(this.network, {super.key, this.size = 12});
+
+  final String network;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = networkColor(network);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(networkIcon(network), size: size + 2, color: color),
+        const SizedBox(width: 3),
+        Text(
+          networkName(network),
+          style: TextStyle(fontSize: size, color: color, fontWeight: FontWeight.w500),
+        ),
+      ],
+    );
+  }
+}
 
 /// Two messages written by the same person (me counts as one person).
 bool _sameAuthor(StoredMessage a, StoredMessage b) =>
@@ -82,12 +120,6 @@ class ChatAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final mark = switch (network) {
-      'whatsapp' => 'W',
-      'telegram' => 'T',
-      '' => '?',
-      _ => network[0].toUpperCase(),
-    };
     return SizedBox.square(
       dimension: radius * 2,
       child: Stack(
@@ -108,12 +140,9 @@ class ChatAvatar extends StatelessWidget {
               padding: const EdgeInsets.all(3),
               decoration: BoxDecoration(color: theme.colorScheme.surface, shape: BoxShape.circle),
               child: CircleAvatar(
-                radius: radius * 0.3,
-                backgroundColor: network == 'telegram' ? const Color(0xFF2AABEE) : const Color(0xFF25A35A),
-                child: Text(
-                  mark,
-                  style: TextStyle(color: Colors.white, fontSize: radius * 0.3, fontWeight: FontWeight.bold),
-                ),
+                radius: radius * 0.32,
+                backgroundColor: networkColor(network),
+                child: Icon(networkIcon(network), color: Colors.white, size: radius * 0.4),
               ),
             ),
           ),
@@ -174,6 +203,8 @@ class ConversationTile extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(width: 6),
+                          NetworkTag(c.network, size: 11),
+                          const SizedBox(width: 8),
                           Text(
                             shortTime(c.last.sentTime),
                             style: TextStyle(
@@ -495,9 +526,14 @@ class MessageBubble extends StatelessWidget {
     required this.showSender,
     this.tail = true,
     this.onAlwaysShow,
+    this.loadMedia,
+    this.onOpenMedia,
   });
 
   static const alwaysShowKey = Key('always-show');
+
+  /// The attachment of message [id] (a photo, a video's frame, a file's row).
+  static Key mediaKey(int id) => Key('media-$id');
 
   final StoredMessage message;
 
@@ -510,9 +546,17 @@ class MessageBubble extends StatelessWidget {
   /// A hidden message: let this sender through from now on.
   final VoidCallback? onAlwaysShow;
 
+  /// Loads the message's attachment (the small picture with `thumb`); without it, attachments aren't shown.
+  final Future<MediaBytes> Function(StoredMessage m, {bool thumb})? loadMedia;
+
+  /// A tap on the attachment: the photo full screen, the video or file opened.
+  final VoidCallback? onOpenMedia;
+
   @override
   Widget build(BuildContext context) {
     final m = message;
+    final kind = loadMedia == null ? null : m.media;
+    final text = kind == null ? m.text : m.caption;
     final theme = Theme.of(context);
     final p = Palette.of(context);
     final mine = m.isOutgoing;
@@ -550,6 +594,17 @@ class MessageBubble extends StatelessWidget {
                     ),
                   ),
                 ),
+              if (kind != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: _Attachment(
+                    key: mediaKey(m.id),
+                    message: m,
+                    kind: kind,
+                    load: loadMedia!,
+                    onOpen: onOpenMedia,
+                  ),
+                ),
               // The time sits at the end of the text's last line when there is room, else on a line of its own on
               // the right: an invisible copy of the text, ended by a blank as wide as the time, sizes the bubble.
               Stack(
@@ -557,13 +612,13 @@ class MessageBubble extends StatelessWidget {
                   ExcludeSemantics(
                     child: Text.rich(
                       TextSpan(
-                        text: m.text,
+                        text: text,
                         children: const [WidgetSpan(child: SizedBox(width: 44, height: 12))],
                       ),
                       style: body.copyWith(color: Colors.transparent),
                     ),
                   ),
-                  Positioned.fill(child: Text(m.text, style: body)),
+                  Positioned.fill(child: Text(text, style: body)),
                   Positioned(right: 0, bottom: 0, child: Text(_clock(m.sentTime), style: small)),
                 ],
               ),
@@ -612,6 +667,153 @@ class MessageBubble extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A photo or video (its small picture) inside a bubble, or a row for a voice message or file; a tap opens it.
+class _Attachment extends StatefulWidget {
+  const _Attachment({super.key, required this.message, required this.kind, required this.load, this.onOpen});
+
+  final StoredMessage message;
+  final MediaKind kind;
+  final Future<MediaBytes> Function(StoredMessage m, {bool thumb}) load;
+  final VoidCallback? onOpen;
+
+  @override
+  State<_Attachment> createState() => _AttachmentState();
+}
+
+class _AttachmentState extends State<_Attachment> {
+  Future<MediaBytes>? _small;
+
+  bool get _picture => widget.kind == MediaKind.image || widget.kind == MediaKind.video;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_picture) _small = widget.load(widget.message, thumb: true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = Palette.of(context);
+    final kind = widget.kind;
+    if (!_picture) {
+      return Material(
+        color: p.muted.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(6),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: widget.onOpen,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(kind == MediaKind.audio ? Icons.mic : Icons.insert_drive_file, color: p.accent),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    kind.label,
+                    style: TextStyle(color: p.text, fontWeight: FontWeight.w500),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Icon(Icons.download, size: 20, color: p.muted),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    Widget box(Widget child) => SizedBox(
+      width: 240,
+      height: 160,
+      child: ColoredBox(
+        color: p.muted.withValues(alpha: 0.15),
+        child: Center(child: child),
+      ),
+    );
+    Widget failed() => box(
+      Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.broken_image_outlined, color: p.muted),
+            const SizedBox(height: 6),
+            Text(
+              "${kind.label} couldn't be loaded",
+              textAlign: TextAlign.center,
+              style: TextStyle(color: p.muted, fontSize: 12.5),
+            ),
+          ],
+        ),
+      ),
+    );
+    return GestureDetector(
+      onTap: widget.onOpen,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: FutureBuilder<MediaBytes>(
+          future: _small,
+          builder: (context, snap) {
+            if (snap.hasError) return failed();
+            if (!snap.hasData) {
+              return box(const SizedBox.square(dimension: 24, child: CircularProgressIndicator(strokeWidth: 2)));
+            }
+            return Stack(
+              alignment: Alignment.center,
+              children: [
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 120, maxWidth: 320, maxHeight: 340),
+                  child: Image.memory(
+                    snap.data!.bytes,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                    // Until the picture is decoded it has no size: keep the loading box meanwhile.
+                    frameBuilder: (_, child, frame, sync) =>
+                        sync || frame != null ? child : box(Icon(Icons.image_outlined, color: p.muted)),
+                    errorBuilder: (_, _, _) => failed(),
+                  ),
+                ),
+                if (kind == MediaKind.video)
+                  const CircleAvatar(
+                    radius: 24,
+                    backgroundColor: Colors.black54,
+                    child: Icon(Icons.play_arrow, color: Colors.white, size: 32),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// A photo full screen, zoomable.
+class PhotoViewer extends StatelessWidget {
+  const PhotoViewer({super.key, required this.photo});
+
+  final Future<MediaBytes> photo;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: Colors.black,
+    appBar: AppBar(backgroundColor: Colors.black, foregroundColor: Colors.white),
+    body: FutureBuilder<MediaBytes>(
+      future: photo,
+      builder: (context, snap) {
+        if (snap.hasError) {
+          return const Center(
+            child: Text("The photo couldn't be loaded", style: TextStyle(color: Colors.white70)),
+          );
+        }
+        if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+        return InteractiveViewer(maxScale: 6, child: Center(child: Image.memory(snap.data!.bytes)));
+      },
+    ),
+  );
 }
 
 /// The little corner a bubble points with, on the side of whoever wrote it.
@@ -750,7 +952,6 @@ class _ChatScreenState extends State<ChatScreen> {
         final label = t?.conversation.label ?? conv.label;
         final current = t?.conversation ?? conv;
         final group = (current.group ?? false) || messages.any((m) => !m.isOutgoing && m.senderLabel != label);
-        final network = networkName(conv.network);
         final items = buildTimeline(messages, t?.digests ?? const []);
         final extra = t != null && (t.hasOlder || t.loadingOlder) ? 1 : 0;
         final p = Palette.of(context);
@@ -773,9 +974,15 @@ class _ChatScreenState extends State<ChatScreen> {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w500),
                       ),
-                      Text(
-                        current.digestHours > 0 ? '$network · AI summary every ${current.digestHours} h' : network,
-                        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                      Row(
+                        children: [
+                          NetworkTag(conv.network, size: 12),
+                          if (current.digestHours > 0)
+                            Text(
+                              ' · AI summary every ${current.digestHours} h',
+                              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                            ),
+                        ],
                       ),
                     ],
                   ),
@@ -854,6 +1061,8 @@ class _ChatScreenState extends State<ChatScreen> {
       message: m,
       showSender: group,
       tail: tail,
+      loadMedia: c.media,
+      onOpenMedia: () => _openMedia(m),
       onAlwaysShow: m.isHidden && !c.readOnly ? () => c.alwaysShow(m) : null,
     );
     final open = _open.contains(item.key);
@@ -879,6 +1088,28 @@ class _ChatScreenState extends State<ChatScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [row, for (final m in item.messages.reversed) bubble(m)],
     );
+  }
+
+  /// A photo opens full screen in the app; a video, voice message or file in the browser.
+  Future<void> _openMedia(StoredMessage m) async {
+    final c = widget.controller;
+    if (m.media == MediaKind.image) {
+      await Navigator.push(
+        context,
+        MaterialPageRoute<void>(fullscreenDialog: true, builder: (_) => PhotoViewer(photo: c.media(m))),
+      );
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final file = await c.media(m);
+      final ext = file.type.split('/').last.split(';').first;
+      if (!await platform.openMedia(file, 'sieve-${m.id}.$ext')) {
+        messenger.showSnackBar(const SnackBar(content: Text('Open the web app to play videos and open files')));
+      }
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text("${m.media!.label} couldn't be loaded")));
+    }
   }
 
   Widget _footer(BuildContext context, ChatThread t) {

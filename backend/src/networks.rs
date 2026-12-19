@@ -3,7 +3,7 @@
 
 use crate::api::{ApiError, ApiResult, AppState, Session};
 use crate::hub::Hub;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
@@ -107,6 +107,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/networks/{network}/login/{process}/{step}/{kind}", post(step))
         .route("/v1/networks/{network}/logins/{login}", delete(logout))
         .route("/v1/messages/{id}/reply", post(reply))
+        .route("/v1/messages/{id}/media", get(media))
 }
 
 /// Longest reply accepted, in characters.
@@ -117,9 +118,10 @@ struct ReplyBody {
     text: String,
 }
 
-/// A Matrix room id (`!opaque:server`): the chat of a message that came through a bridge.
+/// A Matrix room id (`!opaque:server`, or from room version 12 on `!hash` with no server part): the chat of a
+/// message that came through a bridge.
 fn is_bridged_room(chat_id: &str) -> bool {
-    chat_id.starts_with('!') && chat_id.contains(':')
+    chat_id.len() > 1 && chat_id.starts_with('!') && !chat_id.contains(char::is_whitespace)
 }
 
 /// Answers a message in its chat, sent through the bridge as the account's own WhatsApp/Telegram user.
@@ -158,6 +160,49 @@ async fn reply(
         Err(crate::hub::SendError::Failed(e)) => {
             tracing::warn!(error = %e, network = %m.msg.network, "reply failed");
             Err(ApiError::new(StatusCode::BAD_GATEWAY, "The reply could not be sent; try again"))
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MediaQuery {
+    #[serde(default)]
+    thumb: Option<String>,
+}
+
+/// The photo, video or file a message carries, fetched from the homeserver as the account's Matrix user
+/// (`?thumb=1`: a small picture for the chat, the video's preview frame).
+async fn media(
+    State(s): State<AppState>,
+    Extension(me): Extension<Session>,
+    Path(id): Path<i64>,
+    Query(q): Query<MediaQuery>,
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let none = || ApiError::new(StatusCode::NOT_FOUND, "This message has no attachment that can be shown");
+    let m = me.store.message(id)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "No such message"))?;
+    let hub = match &s.networks.hub {
+        Some(hub) if is_bridged_room(&m.msg.chat_id) && m.msg.external_id.starts_with('$') => hub,
+        _ => return Err(none()),
+    };
+    let thumb = q.thumb.is_some_and(|t| t == "1" || t == "true");
+    match hub.attachment(me.store.account_id(), &m.msg.chat_id, &m.msg.external_id, thumb).await {
+        Ok(Some((content_type, bytes))) => Ok((
+            [
+                (axum::http::header::CONTENT_TYPE, content_type),
+                // Files on the homeserver never change; the browser may keep them (only for this signed-in user).
+                (axum::http::header::CACHE_CONTROL, "private, max-age=604800".to_owned()),
+            ],
+            bytes,
+        )
+            .into_response()),
+        Ok(None) => Err(none()),
+        Err(crate::hub::SendError::NotSignedIn) => {
+            Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Still connecting to the message hub; try again in a moment"))
+        }
+        Err(crate::hub::SendError::Failed(e)) => {
+            tracing::warn!(error = %e, network = %m.msg.network, "attachment download failed");
+            Err(ApiError::new(StatusCode::BAD_GATEWAY, "The attachment could not be loaded; try again"))
         }
     }
 }

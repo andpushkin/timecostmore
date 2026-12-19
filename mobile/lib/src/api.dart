@@ -108,6 +108,13 @@ class SieveApi {
     return r.body.isEmpty ? null : StoredMessage.fromJson(_obj(r));
   }
 
+  /// A message's photo, video or file; with [thumb] the small picture shown in the chat (a video's frame).
+  Future<MediaBytes> media(int id, {bool thumb = false}) async {
+    final r = await _send('GET', '/v1/messages/$id/media',
+        query: thumb ? {'thumb': '1'} : null, timeout: const Duration(seconds: 90));
+    return (type: r.headers['content-type'] ?? 'application/octet-stream', bytes: r.bodyBytes);
+  }
+
   /// Chats with messages in [view], most recently active first.
   Future<List<Conversation>> conversations({Folder view = Folder.inbox}) async =>
       _list(await _send('GET', '/v1/conversations', query: {'view': view.name})).map(Conversation.fromJson).toList();

@@ -81,6 +81,16 @@ void main() {
     expect(tester.widget<TextField>(find.byKey(ChatScreen.composerKey)).controller!.text, 'On my way');
   });
 
+  testWidgets('a chat in a room whose id has no server part can be answered', (tester) async {
+    // Room version 12 ids are "!" and a hash, without ":server".
+    final fake = FakeBackend()
+      ..inbox.clear()
+      ..inbox.add(messageJson(5, text: 'hi there', chatId: '!Vh3Xq0mTn7c2LwYbS1fKpRz8uE4dGa6jHiNoQ5yWv9A', chatName: 'Kate'));
+    await home(tester, fake);
+    await open(tester, 'Kate');
+    expect(find.byKey(ChatScreen.composerKey), findsOneWidget);
+  });
+
   testWidgets('a chat that did not come through a connected account cannot be answered', (tester) async {
     final fake = FakeBackend()
       ..inbox.clear()

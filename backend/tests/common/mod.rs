@@ -75,6 +75,14 @@ pub async fn call(app: &axum::Router, r: Request<Body>) -> (StatusCode, Value) {
     (status, v)
 }
 
+/// Like [call], for answers that aren't JSON: status, content type and the bytes.
+pub async fn call_raw(app: &axum::Router, r: Request<Body>) -> (StatusCode, String, Vec<u8>) {
+    let resp = app.clone().oneshot(r).await.unwrap();
+    let status = resp.status();
+    let ct = resp.headers().get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default();
+    (status, ct, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
 /// Registers `email` and returns its session token.
 pub async fn register(app: &axum::Router, email: &str) -> String {
     let (s, v) = call(app, req("POST", "/v1/auth/register", None, Some(json!({"email": email, "password": "password-123", "name": "Test"})))).await;

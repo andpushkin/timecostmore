@@ -129,4 +129,32 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('SALE'), findsOneWidget);
   });
+
+  testWidgets('every chat in the list says where it comes from', (tester) async {
+    final fake = twoChats()
+      ..inbox.insert(0, {
+        ...messageJson(
+          6,
+          text: 'news',
+          chatId: '!tg:hs',
+          chatName: 'Kate',
+          senderId: '@telegram_1:hs',
+          senderName: 'Kate',
+        ),
+        'network': 'telegram',
+      });
+    await home(tester, phone, fake);
+    Finder inTile(String key, String text) => find.descendant(of: find.byKey(Key(key)), matching: find.text(text));
+    expect(inTile('conversation-whatsapp-!room:hs', 'WhatsApp'), findsOneWidget);
+    expect(inTile('conversation-telegram-!tg:hs', 'Telegram'), findsOneWidget);
+  });
+
+  testWidgets('every contact says where it comes from', (tester) async {
+    await home(tester, phone);
+    await tester.tap(find.text('Contacts'));
+    await tester.pumpAndSettle();
+    final card = find.byKey(const Key('sender-whatsapp-@whatsapp_1:hs'));
+    expect(card, findsOneWidget);
+    expect(find.descendant(of: card, matching: find.text('WhatsApp')), findsOneWidget);
+  });
 }

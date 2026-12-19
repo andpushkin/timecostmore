@@ -8,9 +8,13 @@ use crate::connectors::matrix::{self, MatrixConfig};
 use crate::model::now_ms;
 use crate::pipeline::Pipeline;
 use crate::store::Db;
+use axum::body::Bytes;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Previews of pictures fit in a square this many pixels wide.
+const THUMB_SIZE: u32 = 800;
 
 pub struct Hub {
     db: Db,
@@ -91,6 +95,30 @@ impl Hub {
         self.existing(account).map_err(SendError::Failed)?.ok_or(SendError::NotSignedIn)?;
         let token = self.tokens.lock().unwrap_or_else(|e| e.into_inner()).get(&account).cloned().ok_or(SendError::NotSignedIn)?;
         matrix::send_text(&self.http, &self.homeserver, &token, room, text).await.map_err(SendError::Failed)
+    }
+
+    /// The file attached to a message (event `event_id` in `room`), as the account's Matrix user. With `thumb`, a
+    /// small picture instead: a video's preview frame, or the image scaled down. None: the message has no file.
+    pub async fn attachment(&self, account: i64, room: &str, event_id: &str, thumb: bool) -> Result<Option<(String, Bytes)>, SendError> {
+        self.existing(account).map_err(SendError::Failed)?.ok_or(SendError::NotSignedIn)?;
+        let token = self.tokens.lock().unwrap_or_else(|e| e.into_inner()).get(&account).cloned().ok_or(SendError::NotSignedIn)?;
+        let (http, hs) = (&self.http, self.homeserver.as_str());
+        let content = matrix::event_content(http, hs, &token, room, event_id).await.map_err(SendError::Failed)?;
+        let Some(a) = content.as_ref().and_then(matrix::attachment) else { return Ok(None) };
+        if !thumb {
+            return matrix::download(http, hs, &token, &a.url, None).await.map_err(SendError::Failed);
+        }
+        if let Some(t) = &a.thumbnail {
+            return matrix::download(http, hs, &token, t, None).await.map_err(SendError::Failed);
+        }
+        if !a.mimetype.as_deref().unwrap_or("image/").starts_with("image/") {
+            return Ok(None);
+        }
+        // Pictures the homeserver can't scale (e.g. some GIFs) come whole.
+        match matrix::download(http, hs, &token, &a.url, Some(THUMB_SIZE)).await.map_err(SendError::Failed)? {
+            Some(small) => Ok(Some(small)),
+            None => matrix::download(http, hs, &token, &a.url, None).await.map_err(SendError::Failed),
+        }
     }
 
     /// The account's Matrix user if it has one (making sure its sync loop runs).

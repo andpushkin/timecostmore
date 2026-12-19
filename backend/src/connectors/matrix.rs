@@ -326,6 +326,92 @@ pub async fn send_text(http: &reqwest::Client, homeserver: &str, token: &str, ro
     }
 }
 
+/// A message's file on the homeserver: `mxc://` addresses of the file and of its preview picture (videos).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub url: String,
+    pub thumbnail: Option<String>,
+    pub mimetype: Option<String>,
+}
+
+/// The attachment of an image, video, audio or file message (none for text, or for encrypted files, which
+/// bridges send only to encrypted rooms).
+pub fn attachment(content: &Value) -> Option<Attachment> {
+    if !matches!(content["msgtype"].as_str()?, "m.image" | "m.video" | "m.audio" | "m.file") {
+        return None;
+    }
+    let mxc = |v: &Value| v.as_str().filter(|u| u.starts_with("mxc://")).map(str::to_owned);
+    Some(Attachment {
+        url: mxc(&content["url"])?,
+        thumbnail: mxc(&content["info"]["thumbnail_url"]),
+        mimetype: content["info"]["mimetype"].as_str().map(str::to_owned),
+    })
+}
+
+fn client_url(homeserver: &str, segments: &[&str]) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(homeserver)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("homeserver URL cannot be a base"))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
+/// The content of one event in a room the token's user is in; None if the homeserver doesn't know it.
+pub async fn event_content(http: &reqwest::Client, homeserver: &str, token: &str, room: &str, event_id: &str) -> anyhow::Result<Option<Value>> {
+    let url = client_url(homeserver, &["_matrix", "client", "v3", "rooms", room, "event", event_id])?;
+    let resp = http.get(url).bearer_auth(token).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let resp = resp.error_for_status()?;
+    Ok(Some(resp.json::<Value>().await?["content"].clone()))
+}
+
+/// Largest file passed on (bigger ones are refused rather than held in memory).
+pub const MAX_MEDIA_BYTES: u64 = 50 << 20;
+
+/// Downloads an `mxc://` file (or, with `thumb`, a picture scaled to fit that box), as the token's user.
+/// Returns its content type and bytes; None if the homeserver has no such file (or can't scale it).
+pub async fn download(
+    http: &reqwest::Client,
+    homeserver: &str,
+    token: &str,
+    mxc: &str,
+    thumb: Option<u32>,
+) -> anyhow::Result<Option<(String, axum::body::Bytes)>> {
+    let (server, id) = mxc.strip_prefix("mxc://").and_then(|r| r.split_once('/')).ok_or_else(|| anyhow::anyhow!("not an mxc URL"))?;
+    let mut url = match thumb {
+        Some(_) => client_url(homeserver, &["_matrix", "client", "v1", "media", "thumbnail", server, id])?,
+        None => client_url(homeserver, &["_matrix", "client", "v1", "media", "download", server, id])?,
+    };
+    if let Some(size) = thumb {
+        url.query_pairs_mut()
+            .append_pair("width", &size.to_string())
+            .append_pair("height", &size.to_string())
+            .append_pair("method", "scale");
+    }
+    let resp = http.get(url).bearer_auth(token).send().await?;
+    if matches!(resp.status().as_u16(), 400 | 404) {
+        return Ok(None);
+    }
+    let resp = resp.error_for_status()?;
+    if resp.content_length().is_some_and(|n| n > MAX_MEDIA_BYTES) {
+        anyhow::bail!("file larger than {MAX_MEDIA_BYTES} bytes");
+    }
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let bytes = resp.bytes().await?;
+    if bytes.len() as u64 > MAX_MEDIA_BYTES {
+        anyhow::bail!("file larger than {MAX_MEDIA_BYTES} bytes");
+    }
+    Ok(Some((ct, bytes)))
+}
+
 /// Signs a Matrix user in with its password, returning a fresh access token (always on the same device).
 pub async fn login_user(http: &reqwest::Client, homeserver: &str, user_id: &str, password: &str) -> anyhow::Result<String> {
     let url = format!("{}/_matrix/client/v3/login", homeserver.trim_end_matches('/'));
@@ -536,6 +622,16 @@ pub async fn run(cfg: MatrixConfig, store: Store, pipeline: Arc<Pipeline>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_unencrypted_files_have_an_attachment() {
+        let a = attachment(&serde_json::json!({"msgtype": "m.video", "body": "v.mp4", "url": "mxc://hs/v",
+            "info": {"mimetype": "video/mp4", "thumbnail_url": "mxc://hs/t"}})).unwrap();
+        assert_eq!((a.url.as_str(), a.thumbnail.as_deref(), a.mimetype.as_deref()), ("mxc://hs/v", Some("mxc://hs/t"), Some("video/mp4")));
+        assert_eq!(attachment(&serde_json::json!({"msgtype": "m.image", "body": "a.jpg", "file": {"url": "mxc://hs/e"}})), None, "encrypted");
+        assert_eq!(attachment(&serde_json::json!({"msgtype": "m.text", "body": "hi", "url": "mxc://hs/x"})), None);
+        assert_eq!(attachment(&serde_json::json!({"msgtype": "m.image", "body": "a.jpg", "url": "https://evil.example/a.jpg"})), None);
+    }
+
     use super::*;
 
     fn fixture() -> Vec<IncomingMessage> {

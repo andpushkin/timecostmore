@@ -40,6 +40,9 @@ Future<String?> googleSignIn(String startUrl, String verifier) async {
 /// Only the web app comes back from Google through a page load.
 ({String? code, String? error, String verifier})? pendingAuthResult() => null;
 
+/// Videos and files open only in the web app for now.
+Future<bool> openMedia(MediaBytes m, String name) async => false;
+
 /// The phone apps get notifications through push from the server (not yet); none from the app itself.
 Notifier defaultNotifier() => const NoNotifier();
 

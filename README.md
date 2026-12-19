@@ -139,7 +139,9 @@ list (search, All / Unread) and the open chat beside it. Its sections:
   reply goes out through the connected WhatsApp/Telegram account as you (the account's Matrix user writes into the
   bridged room). Messages the AI hid fold into one row ("2 messages hidden by AI · reason · Show"); a tap shows them
   in place, each with the AI's reason and "Always show this sender". In a summarized group each AI summary stands in
-  for the messages it covers; a tap shows them all. Chats sent in through `/v1/ingest` can't be answered. Opening a
+  for the messages it covers; a tap shows them all. Photos and videos show in their bubbles (a tap opens a photo
+  full screen, a video or file in the browser), and every chat and contact names its network (WhatsApp, Telegram).
+  Chats sent in through `/v1/ingest` can't be answered. Opening a
   chat marks it read.
 - **Contacts**: **People** and **Chats** (groups and channels), each set to Default/Allow/AI/Block. A person's rule
   wins over their chat's rule. Each person and chat can also have its own **AI prompt**: when the AI decides, it gets
@@ -302,6 +304,7 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `GET /v1/messages?network=…&chat_id=…` | one chat's messages (with `view`, `before`, `limit`); the inbox includes your replies (`"verdict":"sent"`), `view=all` every message, hidden ones too |
 | `POST /v1/conversations/read` | `{"network","chat_id","last_id"}`: read up to that message |
 | `POST /v1/messages/{id}/reply` | `{"text":"On my way"}`: answer in the message's chat, as you; 200 with the stored reply when sent, 400 for a message not from a connected account or empty/over 4000 characters, 503 while still connecting |
+| `GET /v1/messages/{id}/media` | The photo, video, voice message or file a bridged message carries, fetched from the homeserver as the account's Matrix user (`?thumb=1`: a picture at most 800 px, a video's preview frame); 404 when it has none |
 | `GET /v1/push/config` | Firebase settings for the Android app `{"api_key","app_id","sender_id","project_id"}`; 404 when the server doesn't push |
 | `POST /v1/push-tokens`, `DELETE /v1/push-tokens` | `{"token","platform":"android"}`: this phone gets pushes for the account / stops |
 | `GET /v1/stream` | Server-Sent Events: `event: message` (message JSON) and `event: digest` (a new summary); each has `"notify"`: whether it deserves a notification under the chat's setting |

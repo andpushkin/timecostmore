@@ -1,6 +1,8 @@
 /// Wire types of the sieve backend API (snake_case JSON).
 library;
 
+import 'dart:typed_data';
+
 enum Policy { allow, ai, block }
 
 enum Scope { sender, chat }
@@ -113,6 +115,22 @@ class LiveEvent {
   final bool notify;
 }
 
+/// What a message carries besides text.
+enum MediaKind {
+  image('📷', 'Photo'),
+  video('🎥', 'Video'),
+  audio('🎤', 'Voice message'),
+  file('📄', 'File');
+
+  const MediaKind(this.icon, this.label);
+
+  final String icon;
+  final String label;
+}
+
+/// An attachment's bytes and type.
+typedef MediaBytes = ({String type, Uint8List bytes});
+
 class StoredMessage {
   const StoredMessage({
     required this.id,
@@ -155,9 +173,31 @@ class StoredMessage {
 
   String get senderLabel => senderName ?? senderId;
 
-  /// Came through a connected account (its chat is a bridged room), so it can be answered from the app.
-  bool get canReply => chatId.startsWith('!') && chatId.contains(':');
+  /// Came through a connected account (its chat is a bridged room: `!opaque:server`, or from room version 12 on
+  /// `!hash` with no server part), so it can be answered from the app.
+  bool get canReply => chatId.length > 1 && chatId.startsWith('!') && !chatId.contains(RegExp(r'\s'));
   bool get isHidden => verdict == 'hidden';
+
+  static final _placeholder = RegExp(r'^\[(image|video|audio|file)\](?:\s+([\s\S]*))?$');
+
+  /// The photo, video, voice message or file it carries: a bridged message whose text is the server's
+  /// "[image] caption" placeholder. Its bytes come from [SieveApi.media].
+  MediaKind? get media {
+    if (!canReply || !externalId.startsWith(r'$')) return null;
+    final m = _placeholder.firstMatch(text);
+    return m == null ? null : MediaKind.values.byName(m.group(1)!);
+  }
+
+  /// The text to show: a photo's caption (maybe empty), otherwise the whole text.
+  String get caption => media == null ? text : (_placeholder.firstMatch(text)!.group(2) ?? '').trim();
+
+  /// One line for the chat list: "📷 beach", "📷 Photo", or the text.
+  String get previewText {
+    final k = media;
+    if (k == null) return text;
+    final c = caption;
+    return '${k.icon} ${c.isEmpty ? k.label : c}';
+  }
 
   /// Written by the owner from Sieve (a reply), not received.
   bool get isOutgoing => verdict == 'sent';
@@ -334,7 +374,7 @@ class Conversation {
 
   /// The latest message as a one-liner: "You: …" for mine, "Name: …" in groups.
   String get preview {
-    final text = last.text.replaceAll('\n', ' ');
+    final text = last.previewText.replaceAll('\n', ' ');
     if (last.isOutgoing) return 'You: $text';
     if (label != last.senderLabel) return '${last.senderLabel}: $text';
     return text;

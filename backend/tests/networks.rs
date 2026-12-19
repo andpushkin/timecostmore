@@ -2,7 +2,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{Opts, call, req};
+use common::{Opts, call, call_raw, req};
 use serde_json::{Value, json};
 use sieve::model::Policy;
 use sieve::networks::{Bridge, Networks};
@@ -23,6 +23,12 @@ struct Matrix {
     reject_sync: bool,
     /// Messages sent: (room, authorization, content).
     sent: Vec<(String, String, Value)>,
+    /// Event contents by event id (GET /rooms/{room}/event/{id}).
+    events: std::collections::HashMap<String, Value>,
+    /// Media by "server/id": (content type, bytes); thumbnails under "thumb:server/id".
+    media: std::collections::HashMap<String, (String, Vec<u8>)>,
+    /// Authorization headers of media and event requests.
+    media_auth: Vec<String>,
 }
 
 /// Requests a fake server received: (method, path-and-query, authorization, body).
@@ -38,7 +44,17 @@ async fn serve(app: axum::Router) -> String {
 /// Homeserver: registers anyone with token "regtok", logs in with the registered password; /sync returns nothing, slowly.
 async fn fake_homeserver(mx: Arc<Mutex<Matrix>>) -> String {
     use axum::routing::{get, post};
-    let (mx2, mx3, mx4) = (mx.clone(), mx.clone(), mx.clone());
+    let (mx2, mx3, mx4, mx5, mx6, mx7) = (mx.clone(), mx.clone(), mx.clone(), mx.clone(), mx.clone(), mx.clone());
+    let auth_of = |h: &axum::http::HeaderMap| h.get("authorization").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default();
+    let media = move |mx: Arc<Mutex<Matrix>>, key: String, h: axum::http::HeaderMap| async move {
+        use axum::response::IntoResponse;
+        let mut m = mx.lock().unwrap();
+        m.media_auth.push(auth_of(&h));
+        match m.media.get(&key) {
+            Some((ct, b)) => ([(axum::http::header::CONTENT_TYPE, ct.clone())], b.clone()).into_response(),
+            None => (StatusCode::NOT_FOUND, axum::Json(json!({"errcode": "M_NOT_FOUND"}))).into_response(),
+        }
+    };
     let app = axum::Router::new()
         .route(
             "/_matrix/client/v3/login",
@@ -91,6 +107,33 @@ async fn fake_homeserver(mx: Arc<Mutex<Matrix>>) -> String {
                     }
                 },
             ),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/event/{event}",
+            get(move |axum::extract::Path((_room, event)): axum::extract::Path<(String, String)>, h: axum::http::HeaderMap| {
+                let mx = mx5.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let mut m = mx.lock().unwrap();
+                    m.media_auth.push(auth_of(&h));
+                    match m.events.get(&event) {
+                        Some(c) => axum::Json(json!({"type": "m.room.message", "event_id": event, "content": c})).into_response(),
+                        None => (StatusCode::NOT_FOUND, axum::Json(json!({"errcode": "M_NOT_FOUND"}))).into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/v1/media/download/{server}/{id}",
+            get(move |axum::extract::Path((server, id)): axum::extract::Path<(String, String)>, h: axum::http::HeaderMap| {
+                media(mx6.clone(), format!("{server}/{id}"), h)
+            }),
+        )
+        .route(
+            "/_matrix/client/v1/media/thumbnail/{server}/{id}",
+            get(move |axum::extract::Path((server, id)): axum::extract::Path<(String, String)>, h: axum::http::HeaderMap| {
+                media(mx7.clone(), format!("thumb:{server}/{id}"), h)
+            }),
         )
         .route(
             "/_matrix/client/v3/sync",
@@ -274,6 +317,81 @@ async fn a_reply_goes_into_the_chats_room_as_the_account() {
     // The reply is part of the conversation, newest.
     let (_, convs) = call(&w.t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
     assert_eq!(convs[0]["last"]["text"], "On my way");
+}
+
+#[tokio::test]
+async fn a_reply_works_in_a_room_whose_id_has_no_server_part() {
+    // Room version 12 (Tuwunel's default) ids are "!" and a hash, without ":server".
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    let room = "!Vh3Xq0mTn7c2LwYbS1fKpRz8uE4dGa6jHiNoQ5yWv9A";
+    let id = bridged_message(&w, u.id, room);
+    let (s, v) = call(&w.t.app, req("POST", &format!("/v1/messages/{id}/reply"), Some(&u.token), Some(json!({"text": "ok"})))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(w.mx.lock().unwrap().sent[0].0, room);
+}
+
+#[tokio::test]
+async fn a_photo_in_a_chat_is_fetched_from_the_homeserver_full_size_or_small() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    let id = bridged_message(&w, u.id, "!mom:hs"); // event "$ev-!mom:hs"
+    {
+        let mut m = w.mx.lock().unwrap();
+        m.events.insert("$ev-!mom:hs".into(), json!({"msgtype": "m.image", "body": "beach.jpg", "url": "mxc://hs/pic1",
+            "info": {"mimetype": "image/jpeg", "w": 1200, "h": 800}}));
+        m.media.insert("hs/pic1".into(), ("image/jpeg".into(), b"FULL-JPEG".to_vec()));
+        m.media.insert("thumb:hs/pic1".into(), ("image/jpeg".into(), b"SMALL".to_vec()));
+    }
+    let (s, ct, body) = call_raw(&w.t.app, req("GET", &format!("/v1/messages/{id}/media"), Some(&u.token), None)).await;
+    assert_eq!((s, ct.as_str(), body.as_slice()), (StatusCode::OK, "image/jpeg", b"FULL-JPEG".as_slice()));
+    let (s, _, body) = call_raw(&w.t.app, req("GET", &format!("/v1/messages/{id}/media?thumb=1"), Some(&u.token), None)).await;
+    assert_eq!((s, body.as_slice()), (StatusCode::OK, b"SMALL".as_slice()));
+    assert!(w.mx.lock().unwrap().media_auth.iter().all(|a| a == "Bearer at"), "as the account's own Matrix user");
+}
+
+#[tokio::test]
+async fn a_video_shows_its_preview_picture_and_plays_in_full() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    let id = bridged_message(&w, u.id, "!mom:hs");
+    {
+        let mut m = w.mx.lock().unwrap();
+        m.events.insert("$ev-!mom:hs".into(), json!({"msgtype": "m.video", "body": "clip.mp4", "url": "mxc://hs/vid",
+            "info": {"mimetype": "video/mp4", "thumbnail_url": "mxc://hs/vidthumb"}}));
+        m.media.insert("hs/vid".into(), ("video/mp4".into(), b"MP4".to_vec()));
+        m.media.insert("hs/vidthumb".into(), ("image/jpeg".into(), b"FRAME".to_vec()));
+    }
+    let (_, ct, body) = call_raw(&w.t.app, req("GET", &format!("/v1/messages/{id}/media?thumb=1"), Some(&u.token), None)).await;
+    assert_eq!((ct.as_str(), body.as_slice()), ("image/jpeg", b"FRAME".as_slice()));
+    let (_, ct, body) = call_raw(&w.t.app, req("GET", &format!("/v1/messages/{id}/media"), Some(&u.token), None)).await;
+    assert_eq!((ct.as_str(), body.as_slice()), ("video/mp4", b"MP4".as_slice()));
+}
+
+#[tokio::test]
+async fn only_your_own_messages_with_an_attachment_have_media() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    let other = common::user(&w.t, "b@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    let id = bridged_message(&w, u.id, "!mom:hs");
+    let text_only = bridged_message(&w, u.id, "!dad:hs");
+    let forwarded = bridged_message(&w, u.id, "family-group");
+    {
+        let mut m = w.mx.lock().unwrap();
+        m.events.insert("$ev-!mom:hs".into(), json!({"msgtype": "m.image", "body": "a.jpg", "url": "mxc://hs/pic1"}));
+        m.events.insert("$ev-!dad:hs".into(), json!({"msgtype": "m.text", "body": "hi"}));
+        m.media.insert("hs/pic1".into(), ("image/jpeg".into(), b"X".to_vec()));
+    }
+    let get = |id: i64, token: &str| req("GET", &format!("/v1/messages/{id}/media"), Some(token), None);
+    assert_eq!(call_raw(&w.t.app, get(id, &other.token)).await.0, StatusCode::NOT_FOUND, "someone else's message");
+    assert_eq!(call_raw(&w.t.app, get(text_only, &u.token)).await.0, StatusCode::NOT_FOUND, "no attachment");
+    assert_eq!(call_raw(&w.t.app, get(forwarded, &u.token)).await.0, StatusCode::NOT_FOUND, "not from a bridge");
+    assert_eq!(call_raw(&w.t.app, get(999, &u.token)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call_raw(&w.t.app, req("GET", &format!("/v1/messages/{id}/media"), None, None)).await.0, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

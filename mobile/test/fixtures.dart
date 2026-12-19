@@ -85,6 +85,10 @@ class FakeBackend {
   /// Statuses a proxy answers the next WhatsApp QR waits with, before the real answer (e.g. Cloudflare's 524).
   List<int> waitGatewayTimeouts = [];
 
+  /// Attachments by message id (GET /v1/messages/{id}/media): full size, and the small picture (?thumb=1).
+  final media = <int, List<int>>{};
+  final thumbs = <int, List<int>>{};
+
   MockClient get client => MockClient.streaming((req, bodyStream) async {
         final body = await bodyStream.bytesToString();
         final copy = http.Request(req.method, req.url)
@@ -93,6 +97,13 @@ class FakeBackend {
         requests.add(copy);
         if (status != 200) return _json(status, {'error': 'nope'});
         final path = req.url.path;
+        final mediaPath = RegExp(r'^/v1/messages/(\d+)/media$').firstMatch(path);
+        if (req.method == 'GET' && mediaPath != null) {
+          final id = int.parse(mediaPath.group(1)!);
+          final bytes = req.url.queryParameters['thumb'] == '1' ? thumbs[id] ?? media[id] : media[id];
+          if (bytes == null) return _json(404, {'error': 'This message has no attachment that can be shown'});
+          return http.StreamedResponse(Stream.value(bytes), 200, headers: {'content-type': 'image/png'});
+        }
         switch ('${req.method} $path') {
           case 'GET /v1/auth/providers':
             return _json(200, {'password': true, 'registration': true, 'google': google});

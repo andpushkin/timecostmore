@@ -81,6 +81,27 @@ class InboxController extends ChangeNotifier {
 
   final SieveApi api;
 
+  /// Attachments loaded lately (key: message id, "t" for the small picture), the least recent dropped first.
+  final _media = <String, Future<MediaBytes>>{};
+  static const _mediaKept = 150;
+
+  /// A message's attachment ([thumb]: the small picture for the chat), fetched once while it stays in use.
+  /// A failed load is forgotten, so the next look tries again.
+  Future<MediaBytes> media(StoredMessage m, {bool thumb = false}) {
+    final key = '${m.id}${thumb ? 't' : ''}';
+    final hit = _media.remove(key);
+    if (hit != null) return _media[key] = hit;
+    final f = api.media(m.id, thumb: thumb);
+    _media[key] = f;
+    f.then((_) {}, onError: (_) {
+      if (identical(_media[key], f)) _media.remove(key);
+    });
+    while (_media.length > _mediaKept) {
+      _media.remove(_media.keys.first);
+    }
+    return f;
+  }
+
   /// The super account is looking at this account: everything can be seen, nothing changed.
   bool get readOnly => account?.readOnly ?? false;
 
