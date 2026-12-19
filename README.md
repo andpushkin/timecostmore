@@ -56,9 +56,10 @@ To run any Flutter command without installing Flutter: `mobile/flutterw flutter 
 `.github/workflows/ci.yml` runs on every push to `main`, on version tags and on pull requests (and by hand). It
 tests and builds, and publishes the images the server deploys (see "Deploy to andpushkin.com").
 
-Builds are cached between runs: Docker layers in GitHub's cache, Rust compilation in **sccache** (a compiler cache like
-ccache, for rustc and the C in bundled SQLite) and Gradle's downloads, carried in and out of the Docker builds with
-`reproducible-containers/buildkit-cache-dance`. Locally the same Dockerfiles cache in BuildKit's cache mounts.
+Builds are cached between runs: Docker layers in GitHub's cache, and Rust compilation in **sccache** (a compiler cache
+like ccache, for rustc and the C in bundled SQLite) with the downloaded crates, carried in and out of the Docker builds
+with `reproducible-containers/buildkit-cache-dance` (warm: tests 86→64 s, release binary 89→30 s). Gradle's cache is
+not carried: copying it took longer than it saved. Locally the same Dockerfiles cache in BuildKit's cache mounts.
 
 | Job | What |
 |---|---|

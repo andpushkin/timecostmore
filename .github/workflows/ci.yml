@@ -166,22 +166,21 @@ jobs:
       - uses: docker/setup-buildx-action@v3
         id: buildx
 
-      # Gradle's downloads and build cache (and the debug signing key), kept between runs: BuildKit's cache mounts
-      # live on the runner, which starts empty. Also spares Maven Central, which rate-limits GitHub's runners.
-      - name: Restore build caches
+      # The debug signing key (used when no release keystore secret is set), kept between runs so every APK is
+      # signed alike. Gradle's cache isn't carried: copying it in and out took longer (~3 min) than it saved (~1 min).
+      - name: Restore the debug signing key
+        id: debugkey
         uses: actions/cache@v4
         with:
           path: ci-cache
-          key: android-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/*.properties', 'mobile/pubspec.lock') }}-${{ github.run_id }}
-          restore-keys: |
-            android-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/*.properties', 'mobile/pubspec.lock') }}-
-            android-
-      - name: Put the build caches into BuildKit (and take them back out after the job)
+          key: android-debug-key-v1
+      - name: Put the debug signing key into BuildKit (and take it back out after the job)
         uses: reproducible-containers/buildkit-cache-dance@v3
         with:
           builder: ${{ steps.buildx.outputs.name }}
           cache-map: |
-            {"ci-cache/gradle": "/root/.gradle", "ci-cache/android-user": "/android-user"}
+            {"ci-cache/android-user": "/android-user"}
+          skip-extraction: ${{ steps.debugkey.outputs.cache-hit }}
 
       - name: Analyze + test
         uses: docker/build-push-action@v6
