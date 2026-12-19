@@ -82,6 +82,11 @@ CREATE TABLE IF NOT EXISTS rules (
     policy TEXT NOT NULL, label TEXT,
     PRIMARY KEY (account_id, scope, network, key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS prompts (
+    account_id INTEGER NOT NULL, scope TEXT NOT NULL, network TEXT NOT NULL, key TEXT NOT NULL,
+    instructions TEXT NOT NULL,
+    PRIMARY KEY (account_id, scope, network, key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 "#;
 
@@ -398,6 +403,47 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Sets the AI prompt for one sender or chat; an empty one removes it.
+    pub fn set_prompt(&self, scope: Scope, network: &str, key: &str, instructions: &str) -> anyhow::Result<()> {
+        let instructions = instructions.trim();
+        let conn = self.lock();
+        if instructions.is_empty() {
+            conn.execute(
+                "DELETE FROM prompts WHERE account_id = ?1 AND scope = ?2 AND network = ?3 AND key = ?4",
+                (self.account, scope.as_str(), network, key),
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO prompts (account_id, scope, network, key, instructions) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (account_id, scope, network, key) DO UPDATE SET instructions = excluded.instructions",
+                (self.account, scope.as_str(), network, key, instructions),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn prompt(&self, scope: Scope, network: &str, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT instructions FROM prompts WHERE account_id = ?1 AND scope = ?2 AND network = ?3 AND key = ?4",
+                (self.account, scope.as_str(), network, key),
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn list_prompts(&self) -> anyhow::Result<Vec<Prompt>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT scope, network, key, instructions FROM prompts WHERE account_id = ?1 ORDER BY network, scope, key",
+        )?;
+        let rows = stmt.query_map([self.account], |r| {
+            Ok(Prompt { scope: parse(0, r.get(0)?)?, network: r.get(1)?, key: r.get(2)?, instructions: r.get(3)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn list_rules(&self) -> anyhow::Result<Vec<Rule>> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
@@ -511,6 +557,22 @@ mod tests {
 
     fn rule(scope: Scope, key: &str, policy: Policy) -> Rule {
         Rule { scope, network: "whatsapp".into(), key: key.into(), policy, label: None }
+    }
+
+    #[test]
+    fn contact_prompts_roundtrip() {
+        let s = Store::open_memory().unwrap();
+        s.set_prompt(Scope::Sender, "whatsapp", "mom", "  Always show, she rarely writes  ").unwrap();
+        s.set_prompt(Scope::Chat, "whatsapp", "!family", "Only plans for the weekend").unwrap();
+        assert_eq!(s.prompt(Scope::Sender, "whatsapp", "mom").unwrap().as_deref(), Some("Always show, she rarely writes"));
+        assert_eq!(s.prompt(Scope::Chat, "whatsapp", "mom").unwrap(), None, "scope is part of key");
+        s.set_prompt(Scope::Sender, "whatsapp", "mom", "Show everything").unwrap();
+        let all = s.list_prompts().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&Prompt { scope: Scope::Sender, network: "whatsapp".into(), key: "mom".into(), instructions: "Show everything".into() }));
+        s.set_prompt(Scope::Sender, "whatsapp", "mom", "   ").unwrap();
+        assert_eq!(s.prompt(Scope::Sender, "whatsapp", "mom").unwrap(), None, "an empty prompt removes it");
+        assert_eq!(s.list_prompts().unwrap().len(), 1);
     }
 
     #[test]

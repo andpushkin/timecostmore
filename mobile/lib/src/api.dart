@@ -113,6 +113,12 @@ class SieveApi {
     return r.statusCode != 404;
   }
 
+  Future<List<ContactPrompt>> prompts() async =>
+      _list(await _send('GET', '/v1/prompts')).map(ContactPrompt.fromJson).toList();
+
+  /// Sets one sender's or chat's AI prompt; empty instructions remove it.
+  Future<void> putPrompt(ContactPrompt p) => _send('PUT', '/v1/prompts', body: p.toJson());
+
   Future<Settings> settings() async =>
       Settings.fromJson(jsonDecode((await _send('GET', '/v1/settings')).body) as Map<String, dynamic>);
 

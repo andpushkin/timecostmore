@@ -119,7 +119,8 @@ address, email and password (or **Create an account**), **Continue with Google**
 
 - **Inbox** (live) and **Hidden** (AI-filtered, with the AI's reason and an "Always show this sender" button).
 - **Contacts**: **People** and **Chats** (groups and channels), each set to Default/Allow/AI/Block. A person's rule
-  wins over their chat's rule.
+  wins over their chat's rule. Each person and chat can also have its own **AI prompt**: when the AI decides, it gets
+  the account's instructions (Settings), then the chat's prompt, then the person's (most specific last).
 - **Accounts**: connect WhatsApp (QR code or pairing code) and Telegram (phone number, code, 2FA password, or QR) and
   disconnect them. A new account opens here.
 - **Settings**: default policy, AI instructions, forwarder token, sign out.
@@ -248,6 +249,7 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `GET /v1/auth/google/start?client=web\|app` | redirects to Google; comes back with a one-time code |
 | `POST /v1/auth/exchange` | `{"code"}` → `{"token","account"}` |
 | `POST /v1/auth/logout`, `GET /v1/me` | end this session; who am I |
+| `GET /v1/prompts`, `PUT /v1/prompts` | AI prompts per sender or chat: `{"scope":"sender\|chat","network","key","instructions"}`; empty `instructions` removes one; at most 4000 characters |
 | `GET /v1/admin/accounts` | super account only: every account |
 | `POST /v1/admin/accounts/{id}/view` | super account only: `{"token","account"}`, a 12-hour read-only session in that account |
 | `POST /v1/ingest-token` | new forwarder token (the old one stops working) |

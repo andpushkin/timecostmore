@@ -50,6 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/senders", get(list_senders))
         .route("/v1/chats", get(list_chats))
         .route("/v1/rules", get(list_rules).put(put_rule).delete(delete_rule))
+        .route("/v1/prompts", get(list_prompts).put(put_prompt))
         .route("/v1/settings", get(get_settings).put(put_settings))
         .route("/v1/admin/accounts", get(auth::admin_accounts))
         .route("/v1/admin/accounts/{id}/view", post(auth::admin_view))
@@ -239,6 +240,22 @@ struct RuleKey {
 
 async fn delete_rule(Extension(me): Extension<Session>, Json(k): Json<RuleKey>) -> ApiResult<StatusCode> {
     Ok(if me.store.delete_rule(k.scope, &k.network, &k.key)? { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND })
+}
+
+/// Longest AI prompt for one sender or chat; every one of them goes into each AI call for that contact.
+const MAX_PROMPT_CHARS: usize = 4000;
+
+async fn list_prompts(Extension(me): Extension<Session>) -> ApiResult<Json<Vec<Prompt>>> {
+    Ok(Json(me.store.list_prompts()?))
+}
+
+/// Sets one sender's or chat's AI prompt; empty instructions remove it.
+async fn put_prompt(Extension(me): Extension<Session>, Json(p): Json<Prompt>) -> ApiResult<StatusCode> {
+    if p.instructions.chars().count() > MAX_PROMPT_CHARS {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("A prompt can be at most {MAX_PROMPT_CHARS} characters")));
+    }
+    me.store.set_prompt(p.scope, &p.network, &p.key, &p.instructions)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_settings(Extension(me): Extension<Session>) -> ApiResult<Json<Settings>> {

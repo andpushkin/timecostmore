@@ -104,6 +104,16 @@ pub struct Rule {
     pub label: Option<String>,
 }
 
+/// The owner's own AI prompt for one sender or one chat; the AI gets it after the account's prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prompt {
+    pub scope: Scope,
+    pub network: String,
+    /// sender_id or chat_id depending on `scope`.
+    pub key: String,
+    pub instructions: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub id: i64,

@@ -104,6 +104,23 @@ async fn settings_roundtrip() {
 }
 
 #[tokio::test]
+async fn contact_prompts_roundtrip() {
+    let t = common::app(common::Opts::default());
+    let u = common::user(&t, "u@x.io", Policy::Ai).await;
+    let app = t.app.clone();
+    let p = json!({"scope": "sender", "network": "whatsapp", "key": "mom", "instructions": "Always show"});
+    assert_eq!(call(&app, req("PUT", "/v1/prompts", Some(&u.token), Some(p.clone()))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, req("GET", "/v1/prompts", Some(&u.token), None)).await.1, json!([p]));
+    let other = common::user(&t, "o@x.io", Policy::Ai).await;
+    assert_eq!(call(&app, req("GET", "/v1/prompts", Some(&other.token), None)).await.1, json!([]), "per account");
+    let clear = json!({"scope": "sender", "network": "whatsapp", "key": "mom", "instructions": ""});
+    assert_eq!(call(&app, req("PUT", "/v1/prompts", Some(&u.token), Some(clear))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, req("GET", "/v1/prompts", Some(&u.token), None)).await.1, json!([]));
+    let long = json!({"scope": "chat", "network": "whatsapp", "key": "c", "instructions": "x".repeat(4001)});
+    assert_eq!(call(&app, req("PUT", "/v1/prompts", Some(&u.token), Some(long))).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn senders_listed_after_ingest() {
     let t = common::app(common::Opts::default());
     let u = common::user(&t, "u@x.io", Policy::Block).await;

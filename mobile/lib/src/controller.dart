@@ -38,6 +38,7 @@ class InboxController extends ChangeNotifier {
   List<Sender> senders = const [];
   List<Chat> chats = const [];
   List<Rule> rules = const [];
+  List<ContactPrompt> prompts = const [];
   List<Network> networks = const [];
   Account? account;
   Settings? settings;
@@ -95,8 +96,35 @@ class InboxController extends ChangeNotifier {
       chats = r[5] as List<Chat>;
       account = r[6] as Account;
     });
+    if (!unauthorized) await _loadPrompts();
     if (!unauthorized) await loadNetworks();
     loading = false;
+    _notify();
+  }
+
+  /// Contact prompts are extra: a server without them (older) still gives everything else.
+  Future<void> _loadPrompts() async {
+    try {
+      prompts = await api.prompts();
+    } catch (_) {
+      prompts = const [];
+    }
+  }
+
+  /// The AI prompt for one sender ([Scope.sender], key = sender id) or chat ([Scope.chat], key = chat id).
+  String? promptFor(Scope scope, String network, String key) {
+    for (final p in prompts) {
+      if (p.scope == scope && p.network == network && p.key == key) return p.instructions;
+    }
+    return null;
+  }
+
+  /// Sets (or with an empty text, removes) one sender's or chat's AI prompt.
+  Future<void> setPrompt(Scope scope, String network, String key, String instructions) async {
+    await _guard(() async {
+      await api.putPrompt(ContactPrompt(scope: scope, network: network, key: key, instructions: instructions.trim()));
+      prompts = await api.prompts();
+    });
     _notify();
   }
 

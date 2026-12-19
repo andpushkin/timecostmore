@@ -85,6 +85,7 @@ class DemoBackend {
   int _nextId = 1;
   final _messages = <Map<String, dynamic>>[];
   final _rules = <Map<String, dynamic>>[];
+  final _prompts = <Map<String, dynamic>>[];
   final _blocked = <String, int>{};
   Map<String, dynamic> _settings = {
     'default_policy': 'ai',
@@ -261,6 +262,13 @@ class DemoBackend {
         return _json(200, list);
       case 'GET /v1/senders':
         return _json(200, _senders());
+      case 'GET /v1/prompts':
+        return _json(200, _prompts);
+      case 'PUT /v1/prompts':
+        final p = jsonDecode(text) as Map<String, dynamic>;
+        _prompts.removeWhere((x) => x['scope'] == p['scope'] && x['network'] == p['network'] && x['key'] == p['key']);
+        if ((p['instructions'] as String).trim().isNotEmpty) _prompts.add(p);
+        return _empty(204);
       case 'GET /v1/rules':
         return _json(200, _rules);
       case 'PUT /v1/rules':

@@ -38,20 +38,26 @@ pub trait Classifier: Send + Sync {
 pub struct Fixed {
     result: Result<Decision, ClassifyError>,
     calls: AtomicUsize,
+    last_instructions: std::sync::Mutex<Option<String>>,
 }
 
 impl Fixed {
     pub fn new(result: Result<Decision, ClassifyError>) -> Self {
-        Self { result, calls: AtomicUsize::new(0) }
+        Self { result, calls: AtomicUsize::new(0), last_instructions: Default::default() }
     }
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+    /// The instructions of the latest call.
+    pub fn instructions(&self) -> Option<String> {
+        self.last_instructions.lock().unwrap().clone()
+    }
 }
 
 impl Classifier for Fixed {
-    fn classify<'a>(&'a self, _: &'a IncomingMessage, _: &'a str) -> BoxFuture<'a, Result<Decision, ClassifyError>> {
+    fn classify<'a>(&'a self, _: &'a IncomingMessage, instructions: &'a str) -> BoxFuture<'a, Result<Decision, ClassifyError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_instructions.lock().unwrap() = Some(instructions.to_owned());
         let r = self.result.clone();
         Box::pin(async move { r })
     }

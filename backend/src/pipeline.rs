@@ -35,6 +35,24 @@ impl Pipeline {
         Ok(m)
     }
 
+    /// The account's prompt, then this chat's, then this sender's (most specific last).
+    fn instructions(&self, store: &Store, m: &IncomingMessage, settings: &Settings) -> anyhow::Result<String> {
+        let mut out = settings.ai_instructions.trim().to_owned();
+        let sections = [
+            ("For this chat", store.prompt(Scope::Chat, &m.network, &m.chat_id)?),
+            ("For this sender", store.prompt(Scope::Sender, &m.network, &m.sender_id)?),
+        ];
+        for (title, prompt) in sections {
+            if let Some(p) = prompt {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(&format!("{title}: {p}"));
+            }
+        }
+        Ok(out)
+    }
+
     /// Processes up to `concurrency` messages at once; results are in input order.
     pub async fn process_many(&self, store: &Store, msgs: Vec<IncomingMessage>, concurrency: usize) -> Vec<anyhow::Result<Outcome>> {
         use futures::StreamExt;
@@ -61,7 +79,7 @@ impl Pipeline {
         let commit = match policy {
             Policy::Block => Commit::Blocked,
             Policy::Allow => Commit::Message { verdict: Verdict::Shown, policy, ai_status: AiStatus::None, ai_reason: None },
-            Policy::Ai => match self.classifier.classify(&m, &settings.ai_instructions).await {
+            Policy::Ai => match self.classifier.classify(&m, &self.instructions(store, &m, &settings)?).await {
                 Ok(d) => Commit::Message {
                     verdict: if d.show { Verdict::Shown } else { Verdict::Hidden },
                     policy,
@@ -150,6 +168,27 @@ mod tests {
             panic!()
         };
         assert_eq!((m.verdict, m.ai_status), (Verdict::Shown, AiStatus::Ok));
+    }
+
+    #[tokio::test]
+    async fn contact_and_chat_prompts_reach_the_ai() {
+        let (store, ai, p) = setup(Policy::Ai, hide());
+        p.process(&store, msg("whatsapp", "e1", "c", "mom", "hi")).await.unwrap();
+        assert_eq!(ai.instructions().as_deref(), Some("only urgent"), "only the account's prompt when there are no others");
+
+        store.set_prompt(Scope::Chat, "whatsapp", "c", "In this group, only plans that involve me").unwrap();
+        store.set_prompt(Scope::Sender, "whatsapp", "mom", "Always show what she asks me").unwrap();
+        p.process(&store, msg("whatsapp", "e2", "c", "mom", "dinner?")).await.unwrap();
+        let got = ai.instructions().unwrap();
+        let (account, chat, sender) = (
+            got.find("only urgent").expect("account prompt"),
+            got.find("In this group, only plans that involve me").expect("chat prompt"),
+            got.find("Always show what she asks me").expect("sender prompt"),
+        );
+        assert!(account < chat && chat < sender, "most specific last: {got}");
+
+        p.process(&store, msg("whatsapp", "e3", "other", "bob", "yo")).await.unwrap();
+        assert_eq!(ai.instructions().as_deref(), Some("only urgent"), "other contacts don't get them");
     }
 
     #[tokio::test]

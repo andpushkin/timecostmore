@@ -38,7 +38,7 @@ async fn an_admin_lists_every_account_and_reads_one() {
     assert_eq!(v[0]["text"], "hello from u", "the admin reads u's messages");
     let (_, me) = call(&t.app, req("GET", "/v1/me", Some(&view), None)).await;
     assert_eq!((me["email"].as_str(), me["read_only"].as_bool()), (Some("u@x.io"), Some(true)));
-    for uri in ["/v1/senders", "/v1/chats", "/v1/rules", "/v1/settings", "/v1/networks"] {
+    for uri in ["/v1/senders", "/v1/chats", "/v1/rules", "/v1/prompts", "/v1/settings", "/v1/networks"] {
         assert_eq!(call(&t.app, req("GET", uri, Some(&view), None)).await.0, StatusCode::OK, "{uri}");
     }
     let (_, own) = call(&t.app, req("GET", "/v1/me", Some(&u.token), None)).await;
@@ -62,6 +62,7 @@ async fn viewing_another_account_changes_nothing() {
         ("PUT", "/v1/settings".to_owned(), Some(json!({"default_policy": "block", "ai_instructions": ""}))),
         ("PUT", "/v1/rules".to_owned(), Some(json!({"network": "whatsapp", "kind": "sender", "value": "shop", "policy": "allow"}))),
         ("DELETE", "/v1/rules?network=whatsapp&kind=sender&value=shop".to_owned(), None),
+        ("PUT", "/v1/prompts".to_owned(), Some(json!({"scope": "sender", "network": "whatsapp", "key": "shop", "instructions": "x"}))),
         ("POST", format!("/v1/messages/{id}/show"), None),
         ("POST", "/v1/ingest-token".to_owned(), None),
         ("POST", "/v1/networks/whatsapp/login/start/qr".to_owned(), None),

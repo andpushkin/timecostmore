@@ -19,6 +19,7 @@ class HomeScreen extends StatefulWidget {
 
   static const instructionsKey = Key('ai-instructions');
   static const forwarderKey = Key('forwarder-token');
+  static const promptKey = Key('contact-prompt');
 
   final InboxController controller;
   final VoidCallback onSignOut;
@@ -217,8 +218,13 @@ class _ContactsTabState extends State<_ContactsTab> {
     final c = widget.controller;
     final defaultName = c.settings?.defaultPolicy.name.toUpperCase() ?? 'default';
     final theme = Theme.of(context);
+    Future<void> editPrompt(Scope scope, String network, String key, String title) async {
+      final text = await _askPrompt(context, title, c.promptFor(scope, network, key));
+      if (text != null) await c.setPrompt(scope, network, key, text);
+    }
+
     Widget card({required Key key, required String title, required String subtitle, required Policy? current,
-            required ValueChanged<Policy?>? onChanged}) =>
+            required ValueChanged<Policy?>? onChanged, String? prompt, VoidCallback? onEditPrompt}) =>
         Card(
           key: key,
           margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -229,6 +235,28 @@ class _ContactsTabState extends State<_ContactsTab> {
               Text(subtitle, style: theme.textTheme.bodySmall),
               const SizedBox(height: 8),
               PolicyPicker(current: current, defaultName: defaultName, onChanged: onChanged),
+              if (prompt != null)
+                InkWell(
+                  onTap: onEditPrompt,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Icon(Icons.auto_awesome, size: 16, color: theme.colorScheme.primary),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text(prompt, style: theme.textTheme.bodyMedium)),
+                      if (onEditPrompt != null) Icon(Icons.edit, size: 16, color: theme.colorScheme.outline),
+                    ]),
+                  ),
+                )
+              else if (onEditPrompt != null)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: onEditPrompt,
+                    icon: const Icon(Icons.auto_awesome, size: 16),
+                    label: const Text('Add AI prompt'),
+                  ),
+                ),
             ]),
           ),
         );
@@ -247,6 +275,8 @@ class _ContactsTabState extends State<_ContactsTab> {
                   subtitle: '${chat.network} · ${chat.messageCount} messages',
                   current: c.policyForChat(chat),
                   onChanged: c.readOnly ? null : (p) => c.setChatPolicy(chat, p),
+                  prompt: c.promptFor(Scope.chat, chat.network, chat.chatId),
+                  onEditPrompt: c.readOnly ? null : () => editPrompt(Scope.chat, chat.network, chat.chatId, chat.label),
                 );
               },
             );
@@ -263,6 +293,8 @@ class _ContactsTabState extends State<_ContactsTab> {
                   subtitle: '${s.network} · ${s.messageCount} messages · ${s.blockedCount} blocked',
                   current: c.policyFor(s),
                   onChanged: c.readOnly ? null : (p) => c.setSenderPolicy(s, p),
+                  prompt: c.promptFor(Scope.sender, s.network, s.senderId),
+                  onEditPrompt: c.readOnly ? null : () => editPrompt(Scope.sender, s.network, s.senderId, s.label),
                 );
               },
             );
@@ -291,6 +323,56 @@ class _ContactsTabState extends State<_ContactsTab> {
       Expanded(child: list),
     ]);
   }
+}
+
+/// Asks for one contact's AI prompt. Returns the new text ('' to remove it), or null when cancelled.
+Future<String?> _askPrompt(BuildContext context, String who, String? current) =>
+    showDialog<String>(context: context, builder: (_) => _PromptDialog(who: who, current: current));
+
+class _PromptDialog extends StatefulWidget {
+  const _PromptDialog({required this.who, required this.current});
+
+  final String who;
+  final String? current;
+
+  @override
+  State<_PromptDialog> createState() => _PromptDialogState();
+}
+
+class _PromptDialogState extends State<_PromptDialog> {
+  late final _text = TextEditingController(text: widget.current ?? '');
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: Text('AI prompt for ${widget.who}'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text("Added to your account's AI instructions when the AI decides about messages here."),
+          const SizedBox(height: 12),
+          TextField(
+            key: HomeScreen.promptKey,
+            controller: _text,
+            autofocus: true,
+            minLines: 3,
+            maxLines: 8,
+            maxLength: 4000,
+            decoration: const InputDecoration(
+              border: OutlineInputBorder(),
+              hintText: 'e.g. Always show questions to me. Hide forwarded videos.',
+            ),
+          ),
+        ]),
+        actions: [
+          if (widget.current != null) TextButton(onPressed: () => Navigator.pop(context, ''), child: const Text('Remove')),
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, _text.text), child: const Text('Save')),
+        ],
+      );
 }
 
 /// Default / Allow / AI / Block for one sender or chat.

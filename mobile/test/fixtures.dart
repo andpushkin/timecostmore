@@ -27,6 +27,10 @@ class FakeBackend {
   final inbox = <Map<String, dynamic>>[messageJson(2, text: 'second'), messageJson(1, text: 'first')];
   final hidden = <Map<String, dynamic>>[messageJson(3, text: 'SALE', verdict: 'hidden', reason: 'promo')];
   final rules = <Map<String, dynamic>>[];
+  final prompts = <Map<String, dynamic>>[];
+
+  /// A server from before contact prompts: /v1/prompts is 404.
+  bool noPrompts = false;
   Map<String, dynamic> settings = {'default_policy': 'ai', 'ai_instructions': ''};
   String sseBody = '';
   int status = 200;
@@ -170,6 +174,14 @@ class FakeBackend {
             return _json(200, [
               {'network': 'whatsapp', 'sender_id': '@whatsapp_1:hs', 'display_name': 'Mom', 'last_seen': 1, 'message_count': 3, 'blocked_count': 0}
             ]);
+          case 'GET /v1/prompts':
+            if (noPrompts) return http.StreamedResponse(const Stream.empty(), 404);
+            return _json(200, prompts);
+          case 'PUT /v1/prompts':
+            final p = jsonDecode(body) as Map<String, dynamic>;
+            prompts.removeWhere((x) => x['scope'] == p['scope'] && x['network'] == p['network'] && x['key'] == p['key']);
+            if ((p['instructions'] as String).trim().isNotEmpty) prompts.add(p);
+            return http.StreamedResponse(const Stream.empty(), 204);
           case 'GET /v1/rules':
             return _json(200, rules);
           case 'PUT /v1/rules':

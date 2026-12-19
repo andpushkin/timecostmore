@@ -130,6 +130,25 @@ class Rule {
       {'scope': scope.name, 'network': network, 'key': key, 'policy': policy.name, 'label': label};
 }
 
+/// The owner's own AI prompt for one sender or chat, given to the AI after the account's prompt.
+class ContactPrompt {
+  const ContactPrompt({required this.scope, required this.network, required this.key, required this.instructions});
+
+  final Scope scope;
+  final String network;
+  final String key;
+  final String instructions;
+
+  factory ContactPrompt.fromJson(Map<String, dynamic> j) => ContactPrompt(
+        scope: Scope.values.byName(j['scope'] as String),
+        network: j['network'] as String,
+        key: j['key'] as String,
+        instructions: j['instructions'] as String,
+      );
+
+  Map<String, dynamic> toJson() => {'scope': scope.name, 'network': network, 'key': key, 'instructions': instructions};
+}
+
 class Settings {
   const Settings({required this.defaultPolicy, required this.aiInstructions});
 
