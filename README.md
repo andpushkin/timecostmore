@@ -58,7 +58,7 @@ tests and builds; it doesn't deploy: the server builds and deploys `main` itself
 
 | Job | What |
 |---|---|
-| Backend + web | `cargo test`, the binary and the web app in Docker; pushes the image `ghcr.io/andpushkin/sieve` on push |
+| Backend + web | `cargo test`, the binary and the web app in Docker; pushes the images `ghcr.io/andpushkin/sieve-web` and `ghcr.io/andpushkin/sieve-backend` on push |
 | Android | `flutter analyze` + `flutter test` and the signed APK in Docker |
 | iOS (macOS runner, not on PRs) | unsigned device release build, and a Simulator build of the demo |
 | Release | `main` updates the rolling **`demo`** pre-release (APK, iOS Simulator app, web app zip, backend binary); a `v*` tag makes a versioned release |
@@ -181,7 +181,7 @@ it). Caddy and TLS come from the `andpushkin` repo, whose `caddy/Caddyfile` rout
 its Docker network.
 
 - **Deploy**: push to `main`. CI (`.github/workflows/ci.yml`) tests, then builds and publishes the web site image
-  `ghcr.io/andpushkin/sieve-web` and then the backend image `ghcr.io/andpushkin/sieve`, both tagged
+  `ghcr.io/andpushkin/sieve-web` and then the backend image `ghcr.io/andpushkin/sieve-backend`, both tagged
   `sha-<commit>`. When CI passes, the `Deploy` workflow makes one SSH call that starts
   `timecostmore-deploy.service`; the server (`deploy/andpushkin/autodeploy.sh`) pulls the web site image, then the
   backend image, and only then replaces both (`setup.sh`) and checks `/healthz`. If CI failed there are no images,

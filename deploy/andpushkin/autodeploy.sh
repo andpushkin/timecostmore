@@ -24,14 +24,14 @@ NEW=$(git rev-parse origin/main)
 
 # First the web site, then the backend; both are replaced only once both are here. Until CI has published this
 # commit's images there is nothing to do: the Deploy workflow starts this again when it has.
-if ! { docker pull -q "$IMAGES/sieve-web:sha-$NEW" && docker pull -q "$IMAGES/sieve:sha-$NEW"; } >/dev/null; then
+if ! { docker pull -q "$IMAGES/sieve-web:sha-$NEW" && docker pull -q "$IMAGES/sieve-backend:sha-$NEW"; } >/dev/null; then
   echo "images for $NEW are not published yet (CI still running or failed); still serving $(cat "$APP/.deployed" 2>/dev/null || echo nothing)"
   exit 0
 fi
 echo "deploying $NEW"
 git checkout -q --force --detach "$NEW"
 docker tag "$IMAGES/sieve-web:sha-$NEW" timecostmore-web:latest
-docker tag "$IMAGES/sieve:sha-$NEW" timecostmore-sieve:latest
+docker tag "$IMAGES/sieve-backend:sha-$NEW" timecostmore-sieve:latest
 
 rsync -a --delete --exclude /data --exclude /.env --exclude /src --exclude /.deployed --exclude /.paused \
   deploy/andpushkin/ "$APP/"
@@ -45,7 +45,7 @@ sh "$APP/setup.sh"
 echo "$NEW" > "$APP/.deployed"
 
 # Keep only the live images.
-docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "^$IMAGES/sieve(-web)?:" \
+docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "^$IMAGES/sieve-(web|backend):" \
   | grep -v ":sha-$NEW$" | xargs -r docker rmi >/dev/null 2>&1 || true
 docker image prune -f >/dev/null
 sleep 5

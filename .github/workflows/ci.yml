@@ -109,7 +109,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/sieve
+          images: ghcr.io/${{ github.repository_owner }}/sieve-backend
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -167,6 +167,24 @@ jobs:
           fi
 
       - name: Build APK
+        id: apk
+        # Maven Central sometimes answers GitHub's shared runners with 429 Too Many Requests; one retry below.
+        continue-on-error: true
+        uses: docker/build-push-action@v6
+        with:
+          context: mobile
+          target: export
+          outputs: type=local,dest=dist
+          build-args: BUILD_NUMBER=${{ github.run_number }}
+          secret-files: ${{ steps.sign.outputs.files }}
+          cache-from: type=gha,scope=mobile
+
+      - name: Wait before retrying
+        if: steps.apk.outcome == 'failure'
+        run: sleep 60
+
+      - name: Build APK (retry)
+        if: steps.apk.outcome == 'failure'
         uses: docker/build-push-action@v6
         with:
           context: mobile
@@ -244,7 +262,7 @@ jobs:
           - sieve-inbox.apk: Android app. Open it and tap \"Try the demo\" to use built-in sample data, no server needed.
           - sieve-ios-simulator.zip: iOS app for the Simulator on a Mac (unzip, then drag Runner.app onto a booted simulator).
           - sieve-web.zip: the same app for browsers. The container image serves it at / (web_root = \"/srv/web\"); on any static host, tap \"Try the demo\".
-          - sieve-linux-amd64: backend binary. The container image is ghcr.io/${GITHUB_REPOSITORY_OWNER}/sieve."
+          - sieve-linux-amd64: backend binary. The container image is ghcr.io/${GITHUB_REPOSITORY_OWNER}/sieve-backend."
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --notes "$notes" --verify-tag
           else
