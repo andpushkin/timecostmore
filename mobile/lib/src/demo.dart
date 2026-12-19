@@ -325,6 +325,10 @@ class DemoBackend {
       }
       return _empty(404);
     }
+    final reply = RegExp(r'^/v1/messages/(\d+)/reply$').firstMatch(path);
+    if (req.method == 'POST' && reply != null) {
+      return _messages.any((m) => m['id'] == int.parse(reply.group(1)!)) ? _empty(204) : _empty(404);
+    }
     final show = RegExp(r'^/v1/messages/(\d+)/show$').firstMatch(path);
     if (req.method == 'POST' && show != null) {
       final id = int.parse(show.group(1)!);

@@ -21,6 +21,7 @@ class HomeScreen extends StatefulWidget {
   static const forwarderKey = Key('forwarder-token');
   static const promptKey = Key('contact-prompt');
   static const contextKey = Key('ai-context');
+  static const replyKey = Key('reply-text');
 
   final InboxController controller;
   final VoidCallback onSignOut;
@@ -195,6 +196,7 @@ class _MessageList extends StatelessWidget {
                 return MessageTile(
                   message: m,
                   onAlwaysShow: view == Folder.hidden && !controller.readOnly ? () => controller.alwaysShow(m) : null,
+                  onReply: m.canReply && !controller.readOnly ? () => _reply(context, controller, m) : null,
                 );
               },
             ),
@@ -374,6 +376,89 @@ class _PromptDialogState extends State<_PromptDialog> {
           FilledButton(onPressed: () => Navigator.pop(context, _text.text), child: const Text('Save')),
         ],
       );
+}
+
+Future<void> _reply(BuildContext context, InboxController c, StoredMessage m) async {
+  final sent = await showDialog<bool>(
+    context: context,
+    builder: (_) => _ReplyDialog(message: m, send: (text) => c.reply(m, text)),
+  );
+  if (sent == true && context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Sent')));
+  }
+}
+
+class _ReplyDialog extends StatefulWidget {
+  const _ReplyDialog({required this.message, required this.send});
+
+  final StoredMessage message;
+
+  /// Returns null when sent, otherwise the error to show.
+  final Future<String?> Function(String text) send;
+
+  @override
+  State<_ReplyDialog> createState() => _ReplyDialogState();
+}
+
+class _ReplyDialogState extends State<_ReplyDialog> {
+  final _text = TextEditingController();
+  bool _sending = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send() async {
+    final text = _text.text.trim();
+    if (text.isEmpty) return;
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    final error = await widget.send(text);
+    if (!mounted) return;
+    if (error == null) {
+      Navigator.pop(context, true);
+    } else {
+      setState(() {
+        _sending = false;
+        _error = error;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final m = widget.message;
+    final theme = Theme.of(context);
+    return AlertDialog(
+      title: Text('Reply to ${m.senderLabel}'),
+      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(m.text, maxLines: 3, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
+        const SizedBox(height: 4),
+        Text('Sent as you on ${m.network}${m.chatName != null ? ', in ${m.chatName}' : ''}.',
+            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline)),
+        const SizedBox(height: 12),
+        TextField(
+          key: HomeScreen.replyKey,
+          controller: _text,
+          autofocus: true,
+          minLines: 1,
+          maxLines: 6,
+          maxLength: 4000,
+          decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'Your reply'),
+        ),
+        if (_error != null) Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
+      ]),
+      actions: [
+        TextButton(onPressed: _sending ? null : () => Navigator.pop(context, false), child: const Text('Cancel')),
+        FilledButton(onPressed: _sending ? null : _send, child: const Text('Send')),
+      ],
+    );
+  }
 }
 
 /// Default / Allow / AI / Block for one sender or chat.

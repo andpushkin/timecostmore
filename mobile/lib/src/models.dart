@@ -41,6 +41,9 @@ class StoredMessage {
   final int receivedAt;
 
   String get senderLabel => senderName ?? senderId;
+
+  /// Came through a connected account (its chat is a bridged room), so it can be answered from the app.
+  bool get canReply => chatId.startsWith('!') && chatId.contains(':');
   bool get isHidden => verdict == 'hidden';
   bool get aiUnavailable => aiStatus == 'unavailable';
   DateTime get sentTime => DateTime.fromMillisecondsSinceEpoch(sentAt);

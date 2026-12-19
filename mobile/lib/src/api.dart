@@ -100,6 +100,9 @@ class SieveApi {
     return StoredMessage.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
   }
 
+  /// Answers a message in its chat, sent through the connected account as the user.
+  Future<void> reply(int id, String text) => _send('POST', '/v1/messages/$id/reply', body: {'text': text});
+
   Future<List<Sender>> senders() async => _list(await _send('GET', '/v1/senders')).map(Sender.fromJson).toList();
 
   Future<List<Rule>> rules() async => _list(await _send('GET', '/v1/rules')).map(Rule.fromJson).toList();

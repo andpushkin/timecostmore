@@ -3,11 +3,13 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
-Map<String, dynamic> messageJson(int id, {String text = 'hello', String verdict = 'shown', String? reason}) => {
+Map<String, dynamic> messageJson(int id,
+        {String text = 'hello', String verdict = 'shown', String? reason, String chatId = '!room:hs'}) =>
+    {
       'id': id,
       'network': 'whatsapp',
       'external_id': 'e$id',
-      'chat_id': '!room:hs',
+      'chat_id': chatId,
       'chat_name': 'Family',
       'sender_id': '@whatsapp_1:hs',
       'sender_name': 'Mom',
@@ -28,6 +30,10 @@ class FakeBackend {
   final hidden = <Map<String, dynamic>>[messageJson(3, text: 'SALE', verdict: 'hidden', reason: 'promo')];
   final rules = <Map<String, dynamic>>[];
   final prompts = <Map<String, dynamic>>[];
+
+  /// Replies sent: {'id': message id, 'text': ...}.
+  final replies = <Map<String, dynamic>>[];
+  int replyStatus = 204;
 
   /// A server from before contact prompts: /v1/prompts is 404.
   bool noPrompts = false;
@@ -202,6 +208,12 @@ class FakeBackend {
           case 'GET /v1/stream':
             return http.StreamedResponse(Stream.value(utf8.encode(sseBody)), 200,
                 headers: {'content-type': 'text/event-stream'});
+        }
+        final reply = RegExp(r'^/v1/messages/(\d+)/reply$').firstMatch(path);
+        if (req.method == 'POST' && reply != null) {
+          if (replyStatus != 204) return _json(replyStatus, {'error': 'The reply could not be sent; try again'});
+          replies.add({'id': int.parse(reply.group(1)!), 'text': (jsonDecode(body) as Map<String, dynamic>)['text']});
+          return http.StreamedResponse(const Stream.empty(), 204);
         }
         final show = RegExp(r'^/v1/messages/(\d+)/show$').firstMatch(path);
         if (req.method == 'POST' && show != null) {

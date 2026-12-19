@@ -243,6 +243,19 @@ class InboxController extends ChangeNotifier {
     _notify();
   }
 
+  /// Sends a reply to [m]'s chat. Returns null when sent, otherwise what went wrong.
+  Future<String?> reply(StoredMessage m, String text) async {
+    var sent = false;
+    await _guard(() async {
+      await api.reply(m.id, text);
+      sent = true;
+    });
+    final failure = sent ? null : error;
+    error = null; // shown in the reply dialog, not as a banner
+    _notify();
+    return failure;
+  }
+
   Future<void> saveSettings(Settings s) async {
     await _guard(() async {
       await api.putSettings(s);

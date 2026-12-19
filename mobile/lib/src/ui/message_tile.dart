@@ -11,12 +11,13 @@ String _time(DateTime t) {
 }
 
 class MessageTile extends StatelessWidget {
-  const MessageTile({super.key, required this.message, this.onAlwaysShow});
+  const MessageTile({super.key, required this.message, this.onAlwaysShow, this.onReply});
 
   static const alwaysShowKey = Key('always-show');
 
   final StoredMessage message;
   final VoidCallback? onAlwaysShow;
+  final VoidCallback? onReply;
 
   @override
   Widget build(BuildContext context) {
@@ -37,11 +38,13 @@ class MessageTile extends StatelessWidget {
           Text(m.text, style: theme.textTheme.bodyMedium),
           if (m.aiReason != null && m.aiReason!.isNotEmpty) Text('AI: ${m.aiReason}', style: small),
           if (m.aiUnavailable) Text('AI filter unavailable, not checked', style: small?.copyWith(color: theme.colorScheme.error)),
-          if (onAlwaysShow != null)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton(key: alwaysShowKey, onPressed: onAlwaysShow, child: const Text('Always show this sender')),
-            ),
+          if (onReply != null || onAlwaysShow != null)
+            Wrap(children: [
+              if (onReply != null)
+                TextButton.icon(onPressed: onReply, icon: const Icon(Icons.reply, size: 18), label: const Text('Reply')),
+              if (onAlwaysShow != null)
+                TextButton(key: alwaysShowKey, onPressed: onAlwaysShow, child: const Text('Always show this sender')),
+            ]),
         ],
       ),
       isThreeLine: true,

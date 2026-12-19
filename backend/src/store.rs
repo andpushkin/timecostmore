@@ -329,6 +329,14 @@ impl Store {
         touch_sender(&self.lock(), self.account, m, blocked)
     }
 
+    /// One of this account's messages; None if it has no such message.
+    pub fn message(&self, id: i64) -> anyhow::Result<Option<StoredMessage>> {
+        Ok(self
+            .lock()
+            .query_row(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1 AND account_id = ?2"), (id, self.account), row_to_message)
+            .optional()?)
+    }
+
     /// Moves one of this account's messages to the inbox. None if it has no such message.
     pub fn show_message(&self, id: i64) -> anyhow::Result<Option<StoredMessage>> {
         let conn = self.lock();

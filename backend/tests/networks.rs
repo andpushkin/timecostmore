@@ -21,6 +21,8 @@ struct Matrix {
     register_delay_ms: u64,
     /// Every /sync answers 401 (a homeserver that keeps rejecting tokens).
     reject_sync: bool,
+    /// Messages sent: (room, authorization, content).
+    sent: Vec<(String, String, Value)>,
 }
 
 /// Requests a fake server received: (method, path-and-query, authorization, body).
@@ -36,7 +38,7 @@ async fn serve(app: axum::Router) -> String {
 /// Homeserver: registers anyone with token "regtok", logs in with the registered password; /sync returns nothing, slowly.
 async fn fake_homeserver(mx: Arc<Mutex<Matrix>>) -> String {
     use axum::routing::{get, post};
-    let (mx2, mx3) = (mx.clone(), mx.clone());
+    let (mx2, mx3, mx4) = (mx.clone(), mx.clone(), mx.clone());
     let app = axum::Router::new()
         .route(
             "/_matrix/client/v3/login",
@@ -74,6 +76,21 @@ async fn fake_homeserver(mx: Arc<Mutex<Matrix>>) -> String {
                     }
                 }
             }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/send/m.room.message/{txn}",
+            axum::routing::put(
+                move |axum::extract::Path((room, _txn)): axum::extract::Path<(String, String)>,
+                      headers: axum::http::HeaderMap,
+                      axum::Json(b): axum::Json<Value>| {
+                    let mx = mx4.clone();
+                    async move {
+                        let auth = headers.get("authorization").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default();
+                        mx.lock().unwrap().sent.push((room, auth, b));
+                        axum::Json(json!({"event_id": "$sent"}))
+                    }
+                },
+            ),
         )
         .route(
             "/_matrix/client/v3/sync",
@@ -216,6 +233,62 @@ async fn rejected_tokens_back_off() {
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     let n = w.mx.lock().unwrap().logins.len();
     assert!((1..=3).contains(&n), "{n} sign-ins in 1.5 s");
+}
+
+/// Stores a message for `account` as the Matrix connector would (chat = the bridged room) and returns its id.
+fn bridged_message(w: &World, account: i64, chat: &str) -> i64 {
+    use sieve::model::Commit;
+    let store = w.t.db.account(account);
+    let m = sieve::model::IncomingMessage {
+        network: "whatsapp".into(),
+        external_id: format!("$ev-{chat}"),
+        chat_id: chat.into(),
+        chat_name: Some("Mom".into()),
+        sender_id: "@whatsapp_1:hs".into(),
+        sender_name: Some("Mom".into()),
+        text: "Dinner at 7?".into(),
+        sent_at: 1,
+    };
+    let shown = Commit::Message {
+        verdict: sieve::model::Verdict::Shown,
+        policy: Policy::Allow,
+        ai_status: sieve::model::AiStatus::None,
+        ai_reason: None,
+    };
+    store.commit(&m, shown).unwrap();
+    store.list_messages(sieve::model::Verdict::Shown, None, 1).unwrap()[0].id
+}
+
+#[tokio::test]
+async fn a_reply_goes_into_the_chats_room_as_the_account() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    let id = bridged_message(&w, u.id, "!mom:hs");
+
+    let (s, v) = call(&w.t.app, req("POST", &format!("/v1/messages/{id}/reply"), Some(&u.token), Some(json!({"text": " On my way "})))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let sent = w.mx.lock().unwrap().sent.clone();
+    assert_eq!(sent, [("!mom:hs".to_owned(), "Bearer at".to_owned(), json!({"msgtype": "m.text", "body": "On my way"}))]);
+}
+
+#[tokio::test]
+async fn replies_that_cannot_be_sent_are_refused() {
+    let w = world().await;
+    let u = common::user(&w.t, "a@x.io", Policy::Allow).await;
+    let other = common::user(&w.t, "b@x.io", Policy::Allow).await;
+    call(&w.t.app, req("GET", "/v1/networks", Some(&u.token), None)).await;
+    let id = bridged_message(&w, u.id, "!mom:hs");
+    let forwarded = bridged_message(&w, u.id, "family-group");
+    let reply = |id: i64, token: &str, text: &str| {
+        req("POST", &format!("/v1/messages/{id}/reply"), Some(token), Some(json!({"text": text})))
+    };
+    assert_eq!(call(&w.t.app, reply(id, &u.token, "  ")).await.0, StatusCode::BAD_REQUEST, "empty");
+    assert_eq!(call(&w.t.app, reply(id, &u.token, &"x".repeat(4001))).await.0, StatusCode::BAD_REQUEST, "too long");
+    assert_eq!(call(&w.t.app, reply(forwarded, &u.token, "hi")).await.0, StatusCode::BAD_REQUEST, "not from a bridge");
+    assert_eq!(call(&w.t.app, reply(id, &other.token, "hi")).await.0, StatusCode::NOT_FOUND, "someone else's message");
+    assert_eq!(call(&w.t.app, reply(999, &u.token, "hi")).await.0, StatusCode::NOT_FOUND);
+    assert!(w.mx.lock().unwrap().sent.is_empty());
 }
 
 #[tokio::test]

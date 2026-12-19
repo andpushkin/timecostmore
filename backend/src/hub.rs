@@ -21,6 +21,9 @@ pub struct Hub {
     prefixes: Vec<(String, String)>,
     http: reqwest::Client,
     running: Mutex<HashSet<i64>>,
+    /// Per account: the access token its sync loop is using. Sending reuses it, because signing in
+    /// again (on the one device) would end the sync loop's token.
+    tokens: Arc<Mutex<HashMap<i64, String>>>,
     /// Per account: serializes Matrix user creation so two requests can't create two users for one account,
     /// without making other accounts wait.
     creating: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
@@ -44,6 +47,7 @@ impl Hub {
             prefixes,
             http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("client builds"),
             running: Mutex::new(HashSet::new()),
+            tokens: Arc::default(),
             creating: Mutex::new(HashMap::new()),
         }
     }
@@ -82,6 +86,13 @@ impl Hub {
         Ok(user)
     }
 
+    /// Sends `text` into a bridged room as the account's Matrix user (the bridge passes it on as them).
+    pub async fn send_text(&self, account: i64, room: &str, text: &str) -> Result<String, SendError> {
+        self.existing(account).map_err(SendError::Failed)?.ok_or(SendError::NotSignedIn)?;
+        let token = self.tokens.lock().unwrap_or_else(|e| e.into_inner()).get(&account).cloned().ok_or(SendError::NotSignedIn)?;
+        matrix::send_text(&self.http, &self.homeserver, &token, room, text).await.map_err(SendError::Failed)
+    }
+
     /// The account's Matrix user if it has one (making sure its sync loop runs).
     fn existing(&self, account: i64) -> anyhow::Result<Option<String>> {
         let a = self.db.get_account(account)?.ok_or_else(|| anyhow::anyhow!("no account {account}"))?;
@@ -94,7 +105,7 @@ impl Hub {
         }
         let (http, homeserver, prefixes) = (self.http.clone(), self.homeserver.clone(), self.prefixes.clone());
         let password = matrix::derive_password(&self.secret_key, localpart(&user_id));
-        let (store, pipeline) = (self.db.account(account), self.pipeline.clone());
+        let (store, pipeline, tokens) = (self.db.account(account), self.pipeline.clone(), self.tokens.clone());
         tokio::spawn(async move {
             let mut token = token;
             let mut backoff = 1u64;
@@ -116,6 +127,7 @@ impl Hub {
                         }
                     },
                 };
+                tokens.lock().unwrap_or_else(|e| e.into_inner()).insert(account, access_token.clone());
                 let cfg = MatrixConfig {
                     homeserver: homeserver.clone(),
                     user_id: user_id.clone(),
@@ -134,6 +146,13 @@ impl Hub {
             }
         });
     }
+}
+
+#[derive(Debug)]
+pub enum SendError {
+    /// The account has no Matrix user, or it hasn't signed in yet.
+    NotSignedIn,
+    Failed(anyhow::Error),
 }
 
 /// `sieve_1_ab` from `@sieve_1_ab:server`: the part the password is derived from (known before registering).

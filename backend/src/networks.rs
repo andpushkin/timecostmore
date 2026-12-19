@@ -106,6 +106,56 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/networks/{network}/login/{process}/cancel", post(cancel))
         .route("/v1/networks/{network}/login/{process}/{step}/{kind}", post(step))
         .route("/v1/networks/{network}/logins/{login}", delete(logout))
+        .route("/v1/messages/{id}/reply", post(reply))
+}
+
+/// Longest reply accepted, in characters.
+pub const MAX_REPLY_CHARS: usize = 4000;
+
+#[derive(serde::Deserialize)]
+struct ReplyBody {
+    text: String,
+}
+
+/// A Matrix room id (`!opaque:server`): the chat of a message that came through a bridge.
+fn is_bridged_room(chat_id: &str) -> bool {
+    chat_id.starts_with('!') && chat_id.contains(':')
+}
+
+/// Answers a message in its chat, sent through the bridge as the account's own WhatsApp/Telegram user.
+async fn reply(
+    State(s): State<AppState>,
+    Extension(me): Extension<Session>,
+    Path(id): Path<i64>,
+    Json(body): Json<ReplyBody>,
+) -> ApiResult<StatusCode> {
+    let m = me.store.message(id)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "No such message"))?;
+    let text = body.text.trim();
+    if text.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "A reply needs some text"));
+    }
+    if text.chars().count() > MAX_REPLY_CHARS {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("A reply can be at most {MAX_REPLY_CHARS} characters")));
+    }
+    let hub = match &s.networks.hub {
+        Some(hub) if is_bridged_room(&m.msg.chat_id) => hub,
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "This message didn't come through a connected account, so it can't be answered from here",
+            ));
+        }
+    };
+    match hub.send_text(me.store.account_id(), &m.msg.chat_id, text).await {
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(crate::hub::SendError::NotSignedIn) => {
+            Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Still connecting to the message hub; try again in a moment"))
+        }
+        Err(crate::hub::SendError::Failed(e)) => {
+            tracing::warn!(error = %e, network = %m.msg.network, "reply failed");
+            Err(ApiError::new(StatusCode::BAD_GATEWAY, "The reply could not be sent; try again"))
+        }
+    }
 }
 
 async fn list(State(s): State<AppState>, Extension(me): Extension<Session>) -> ApiResult<Json<Value>> {

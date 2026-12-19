@@ -280,6 +280,26 @@ pub fn derive_password(secret_key: &str, username: &str) -> String {
     mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Sends a plain-text message into `room` as the token's user; returns the new event id.
+/// A bridged room passes it on to the chat network (WhatsApp, Telegram) as that user.
+pub async fn send_text(http: &reqwest::Client, homeserver: &str, token: &str, room: &str, text: &str) -> anyhow::Result<String> {
+    let mut txn = [0u8; 8];
+    getrandom::fill(&mut txn).expect("OS random number generator");
+    let txn: String = txn.iter().map(|b| format!("{b:02x}")).collect();
+    let mut url = reqwest::Url::parse(homeserver)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("homeserver URL cannot be a base"))?
+        .pop_if_empty()
+        .extend(["_matrix", "client", "v3", "rooms", room, "send", "m.room.message", &txn]);
+    let resp = http.put(url).bearer_auth(token).json(&serde_json::json!({"msgtype": "m.text", "body": text})).send().await?;
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    match v["event_id"].as_str() {
+        Some(id) if status.is_success() => Ok(id.to_owned()),
+        _ => anyhow::bail!("sending to {room} failed: {status}: {}", v["error"].as_str().unwrap_or("")),
+    }
+}
+
 /// Signs a Matrix user in with its password, returning a fresh access token (always on the same device).
 pub async fn login_user(http: &reqwest::Client, homeserver: &str, user_id: &str, password: &str) -> anyhow::Result<String> {
     let url = format!("{}/_matrix/client/v3/login", homeserver.trim_end_matches('/'));

@@ -64,6 +64,7 @@ async fn viewing_another_account_changes_nothing() {
         ("DELETE", "/v1/rules?network=whatsapp&kind=sender&value=shop".to_owned(), None),
         ("PUT", "/v1/prompts".to_owned(), Some(json!({"scope": "sender", "network": "whatsapp", "key": "shop", "instructions": "x"}))),
         ("POST", format!("/v1/messages/{id}/show"), None),
+        ("POST", format!("/v1/messages/{id}/reply"), Some(json!({"text": "sent as them"}))),
         ("POST", "/v1/ingest-token".to_owned(), None),
         ("POST", "/v1/networks/whatsapp/login/start/qr".to_owned(), None),
         ("DELETE", "/v1/networks/whatsapp/logins/777".to_owned(), None),
