@@ -242,6 +242,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          # Only the release files: the Docker build records (*.dockerbuild) sometimes fail to download.
+          pattern: sieve-*
       - name: Collect files
         run: |
           mkdir -p out
