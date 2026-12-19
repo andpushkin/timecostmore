@@ -174,8 +174,11 @@ server URL. A server on another origin would need CORS, which sieve does not ena
 
 ### Deploy to andpushkin.com
 
-Live at https://timecostmore.andpushkin.com (web app) and https://timecostmorebackend.andpushkin.com (API; the phone
-apps use this address). `deploy/andpushkin/` holds the server's compose project: Tuwunel, the WhatsApp bridge, sieve
+Live at https://timecostmore.andpushkin.com (only "Sign in with Google"; the web app itself is at
+https://timecostmore.andpushkin.com/test/) and https://timecostmorebackend.andpushkin.com (API; the phone apps use this
+address). The sign-in page (`deploy/web-landing/index.html`) starts Google sign-in the way the app does and the backend
+(`web_url` = `…/test`) sends the browser back into the app, signed in. The web image is built with
+`WEB_APP_PATH=/test/`; without it the app is at `/` and there is no separate sign-in page. `deploy/andpushkin/` holds the server's compose project: Tuwunel, the WhatsApp bridge, sieve
 and the web app (nginx, built with `SIEVE_SERVER` = the backend address; the backend's `web_url` lets that page call
 it). Caddy and TLS come from the `andpushkin` repo, whose `caddy/Caddyfile` routes both names to these containers over
 its Docker network.

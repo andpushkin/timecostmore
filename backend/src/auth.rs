@@ -342,6 +342,9 @@ mod tests {
         let split = AuthService::new(true, Some("https://api.example".into()), None).with_web_url(Some("https://app.example/".into()));
         assert_eq!(split.client_redirect(ClientKind::Web, Ok("c1")), "https://app.example/?auth_code=c1");
         assert_eq!(split.client_redirect(ClientKind::Web, Err("no")), "https://app.example/?auth_error=no");
+        // The app under a path (a sign-in page at /): back into the app, not to the sign-in page.
+        let under = AuthService::new(true, None, None).with_web_url(Some("https://app.example/test".into()));
+        assert_eq!(under.client_redirect(ClientKind::Web, Ok("c1")), "https://app.example/test/?auth_code=c1");
     }
 
     /// Argon2 needs 19 MiB per run: only a few may run at once, however many requests arrive.

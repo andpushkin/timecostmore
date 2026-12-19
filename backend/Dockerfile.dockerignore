@@ -10,3 +10,4 @@
 !mobile/lib
 !mobile/web
 !deploy/web-nginx.conf
+!deploy/web-landing

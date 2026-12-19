@@ -43,15 +43,24 @@ COPY mobile/web ./web
 # Empty: the app talks to the host that serves it. Set it when another host serves the web app (then set the
 # backend's web_url to that host, so the browser may call the API).
 ARG SIEVE_SERVER=""
-RUN flutter build web --release --no-web-resources-cdn --dart-define=SIEVE_SERVER=${SIEVE_SERVER} && cp -r build/web /web
+# Where the app is served, with slashes at both ends (web-site: e.g. /test/, with a Google sign-in page at /).
+ARG WEB_APP_PATH=/
+RUN flutter build web --release --no-web-resources-cdn --base-href "${WEB_APP_PATH}" \
+      --dart-define=SIEVE_SERVER=${SIEVE_SERVER} && cp -r build/web /web
 
 FROM scratch AS web-export
 COPY --from=web /web /
 
-# The web app alone, for a host of its own.
+# The web app alone, for a host of its own: the app at WEB_APP_PATH and, when that isn't /, a page at / with only
+# "Sign in with Google" (deploy/web-landing), which leads into the app (set the backend's web_url to the app's URL).
 FROM nginx:1-alpine AS web-site
+ARG SIEVE_SERVER=""
+ARG WEB_APP_PATH=/
 COPY deploy/web-nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=web /web /usr/share/nginx/html
+COPY deploy/web-landing/index.html /usr/share/nginx/html/index.html
+RUN sed -i "s#__APP_PATH__#${WEB_APP_PATH}#g" /etc/nginx/conf.d/default.conf /usr/share/nginx/html/index.html \
+ && sed -i "s#__SIEVE_SERVER__#${SIEVE_SERVER}#g" /usr/share/nginx/html/index.html
+COPY --from=web /web /usr/share/nginx/html${WEB_APP_PATH}
 
 # rustls + bundled SQLite: only libc/libgcc needed at runtime.
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
