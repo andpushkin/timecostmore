@@ -5,7 +5,7 @@ import '../api.dart';
 import '../controller.dart';
 import '../models.dart';
 import 'accounts_screen.dart';
-import 'message_tile.dart';
+import 'chat_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
@@ -21,7 +21,6 @@ class HomeScreen extends StatefulWidget {
   static const forwarderKey = Key('forwarder-token');
   static const promptKey = Key('contact-prompt');
   static const contextKey = Key('ai-context');
-  static const replyKey = Key('reply-text');
 
   final InboxController controller;
   final VoidCallback onSignOut;
@@ -114,8 +113,8 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
           Expanded(child: switch (_tab) {
-            0 => _MessageList(controller: c, view: Folder.inbox),
-            1 => _MessageList(controller: c, view: Folder.hidden),
+            0 => _ChatList(controller: c, view: Folder.inbox),
+            1 => _ChatList(controller: c, view: Folder.hidden),
             2 => _ContactsTab(controller: c),
             _accountsTab => AccountsView(controller: c),
             _ => _SettingsTab(
@@ -136,8 +135,8 @@ class _HomeScreenState extends State<HomeScreen> {
             const NavigationDestination(icon: Icon(Icons.inbox), label: 'Inbox'),
             NavigationDestination(
               icon: Badge(
-                isLabelVisible: c.hidden.isNotEmpty,
-                label: Text('${c.hidden.length}'),
+                isLabelVisible: c.hiddenCount > 0,
+                label: Text('${c.hiddenCount}'),
                 child: const Icon(Icons.filter_alt),
               ),
               label: 'Hidden',
@@ -155,50 +154,35 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-class _MessageList extends StatelessWidget {
-  const _MessageList({required this.controller, required this.view});
+/// The chats of one folder, most recently active first; a tap opens the conversation.
+class _ChatList extends StatelessWidget {
+  const _ChatList({required this.controller, required this.view});
 
   final InboxController controller;
   final Folder view;
 
   @override
   Widget build(BuildContext context) {
-    final items = view == Folder.inbox ? controller.inbox : controller.hidden;
+    final chats = view == Folder.inbox ? controller.inboxChats : controller.hiddenChats;
     return RefreshIndicator(
       onRefresh: controller.refresh,
-      child: items.isEmpty
+      child: chats.isEmpty
           ? ListView(children: [
               const SizedBox(height: 120),
               Center(child: Text(view == Folder.inbox ? 'No messages yet' : 'Nothing hidden')),
             ])
-          : ListView.separated(
-              itemCount: items.length + 1,
-              separatorBuilder: (_, _) => const Divider(height: 1),
-              itemBuilder: (context, i) {
-                if (i == items.length) {
-                  if (controller.loadingOlder(view)) {
-                    return const Padding(
-                      padding: EdgeInsets.all(12),
-                      child: Center(child: SizedBox.square(dimension: 24, child: CircularProgressIndicator(strokeWidth: 2))),
-                    );
-                  }
-                  if (controller.hasOlder(view)) {
-                    return TextButton(onPressed: () => controller.loadMore(view), child: const Text('Load older'));
-                  }
-                  return Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Center(
-                      child: Text('No older messages', style: TextStyle(color: Theme.of(context).colorScheme.outline)),
-                    ),
-                  );
-                }
-                final m = items[i];
-                return MessageTile(
-                  message: m,
-                  onAlwaysShow: view == Folder.hidden && !controller.readOnly ? () => controller.alwaysShow(m) : null,
-                  onReply: m.canReply && !controller.readOnly ? () => _reply(context, controller, m) : null,
-                );
-              },
+          : ListView.builder(
+              itemCount: chats.length,
+              itemBuilder: (context, i) => ConversationTile(
+                key: Key('conversation-${chats[i].network}-${chats[i].chatId}'),
+                conversation: chats[i],
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => ChatScreen(controller: controller, conversation: chats[i], view: view),
+                  ),
+                ),
+              ),
             ),
     );
   }
@@ -376,89 +360,6 @@ class _PromptDialogState extends State<_PromptDialog> {
           FilledButton(onPressed: () => Navigator.pop(context, _text.text), child: const Text('Save')),
         ],
       );
-}
-
-Future<void> _reply(BuildContext context, InboxController c, StoredMessage m) async {
-  final sent = await showDialog<bool>(
-    context: context,
-    builder: (_) => _ReplyDialog(message: m, send: (text) => c.reply(m, text)),
-  );
-  if (sent == true && context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Sent')));
-  }
-}
-
-class _ReplyDialog extends StatefulWidget {
-  const _ReplyDialog({required this.message, required this.send});
-
-  final StoredMessage message;
-
-  /// Returns null when sent, otherwise the error to show.
-  final Future<String?> Function(String text) send;
-
-  @override
-  State<_ReplyDialog> createState() => _ReplyDialogState();
-}
-
-class _ReplyDialogState extends State<_ReplyDialog> {
-  final _text = TextEditingController();
-  bool _sending = false;
-  String? _error;
-
-  @override
-  void dispose() {
-    _text.dispose();
-    super.dispose();
-  }
-
-  Future<void> _send() async {
-    final text = _text.text.trim();
-    if (text.isEmpty) return;
-    setState(() {
-      _sending = true;
-      _error = null;
-    });
-    final error = await widget.send(text);
-    if (!mounted) return;
-    if (error == null) {
-      Navigator.pop(context, true);
-    } else {
-      setState(() {
-        _sending = false;
-        _error = error;
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final m = widget.message;
-    final theme = Theme.of(context);
-    return AlertDialog(
-      title: Text('Reply to ${m.senderLabel}'),
-      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(m.text, maxLines: 3, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
-        const SizedBox(height: 4),
-        Text('Sent as you on ${m.network}${m.chatName != null ? ', in ${m.chatName}' : ''}.',
-            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline)),
-        const SizedBox(height: 12),
-        TextField(
-          key: HomeScreen.replyKey,
-          controller: _text,
-          autofocus: true,
-          minLines: 1,
-          maxLines: 6,
-          maxLength: 4000,
-          decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'Your reply'),
-        ),
-        if (_error != null) Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
-      ]),
-      actions: [
-        TextButton(onPressed: _sending ? null : () => Navigator.pop(context, false), child: const Text('Cancel')),
-        FilledButton(onPressed: _sending ? null : _send, child: const Text('Send')),
-      ],
-    );
-  }
 }
 
 /// Default / Allow / AI / Block for one sender or chat.

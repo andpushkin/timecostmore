@@ -66,7 +66,7 @@ void main() {
     final c = InboxController(SieveApi('https://h.example', 't', client: (FakeBackend()..noPrompts = true).client));
     await c.refresh();
     expect(c.error, isNull);
-    expect(c.inbox, isNotEmpty);
+    expect(c.inboxChats, isNotEmpty);
     expect(c.prompts, isEmpty);
   });
 }

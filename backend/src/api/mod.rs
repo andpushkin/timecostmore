@@ -45,6 +45,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/logout", post(auth::logout))
         .route("/v1/ingest-token", post(auth::rotate_ingest_token))
         .route("/v1/messages", get(list_messages))
+        .route("/v1/conversations", get(list_conversations))
+        .route("/v1/conversations/read", post(mark_read))
         .route("/v1/messages/{id}/show", post(show_message))
         .route("/v1/stream", get(stream))
         .route("/v1/senders", get(list_senders))
@@ -172,16 +174,50 @@ struct ListQuery {
     view: Option<String>,
     before: Option<i64>,
     limit: Option<u32>,
+    /// With `chat_id`: only that chat's messages (the inbox then includes the owner's replies).
+    network: Option<String>,
+    chat_id: Option<String>,
+}
+
+fn parse_view(view: Option<&str>) -> ApiResult<Verdict> {
+    match view.unwrap_or("inbox") {
+        "inbox" => Ok(Verdict::Shown),
+        "hidden" => Ok(Verdict::Hidden),
+        other => Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown view {other:?}; use inbox|hidden"))),
+    }
 }
 
 async fn list_messages(Extension(me): Extension<Session>, Query(q): Query<ListQuery>) -> ApiResult<Json<Vec<StoredMessage>>> {
-    let view = match q.view.as_deref().unwrap_or("inbox") {
-        "inbox" => Verdict::Shown,
-        "hidden" => Verdict::Hidden,
-        other => return Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown view {other:?}; use inbox|hidden"))),
-    };
+    let view = parse_view(q.view.as_deref())?;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    Ok(Json(me.store.list_messages(view, q.before, limit)?))
+    match (q.network.as_deref(), q.chat_id.as_deref()) {
+        (None, None) => Ok(Json(me.store.list_messages(view, q.before, limit)?)),
+        (Some(network), Some(chat)) => Ok(Json(me.store.chat_messages(view, network, chat, q.before, limit)?)),
+        _ => Err(ApiError(StatusCode::BAD_REQUEST, "network and chat_id go together".into())),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConversationsQuery {
+    view: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn list_conversations(Extension(me): Extension<Session>, Query(q): Query<ConversationsQuery>) -> ApiResult<Json<Vec<Conversation>>> {
+    let view = parse_view(q.view.as_deref())?;
+    Ok(Json(me.store.conversations(view, q.limit.unwrap_or(200).clamp(1, 500))?))
+}
+
+#[derive(Deserialize)]
+struct ReadBody {
+    network: String,
+    chat_id: String,
+    last_id: i64,
+}
+
+async fn mark_read(Extension(me): Extension<Session>, Json(b): Json<ReadBody>) -> ApiResult<StatusCode> {
+    me.store.mark_read(&b.network, &b.chat_id, b.last_id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn show_message(State(s): State<AppState>, Extension(me): Extension<Session>, Path(id): Path<i64>) -> ApiResult<Json<StoredMessage>> {

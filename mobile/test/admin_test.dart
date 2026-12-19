@@ -60,7 +60,12 @@ void main() {
     }
 
     await tab('Hidden');
+    await tester.tap(find.text('Family'));
+    await tester.pumpAndSettle();
+    expect(find.text('SALE'), findsOneWidget);
     expect(find.text('Always show this sender'), findsNothing);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
     await tab('Contacts');
     final pickers = tester.widgetList<SegmentedButton<int>>(find.byType(SegmentedButton<int>));
     expect(pickers, isNotEmpty);

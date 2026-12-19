@@ -128,7 +128,7 @@ async fn reply(
     Extension(me): Extension<Session>,
     Path(id): Path<i64>,
     Json(body): Json<ReplyBody>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<crate::model::StoredMessage>> {
     let m = me.store.message(id)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "No such message"))?;
     let text = body.text.trim();
     if text.is_empty() {
@@ -147,7 +147,11 @@ async fn reply(
         }
     };
     match hub.send_text(me.store.account_id(), &m.msg.chat_id, text).await {
-        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Ok(event_id) => {
+            let sent = me.store.record_sent(&m.msg.network, &m.msg.chat_id, m.msg.chat_name.as_deref(), &event_id, text)?;
+            s.pipeline.publish(me.store.account_id(), &sent);
+            Ok(Json(sent))
+        }
         Err(crate::hub::SendError::NotSignedIn) => {
             Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Still connecting to the message hub; try again in a moment"))
         }

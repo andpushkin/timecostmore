@@ -48,6 +48,41 @@ async fn ingest_then_list() {
 }
 
 #[tokio::test]
+async fn conversations_group_messages_by_chat() {
+    let t = common::app(common::Opts::default());
+    let u = common::user(&t, "a@x.io", Policy::Allow).await;
+    let other = common::user(&t, "b@x.io", Policy::Allow).await;
+    for (ext, chat, text) in [("1", "fam", "dinner?"), ("2", "work", "deploy?"), ("3", "fam", "at 7")] {
+        let mut m = incoming(ext, "mom", text);
+        m["chat_id"] = json!(chat);
+        m["chat_name"] = json!(chat.to_uppercase());
+        assert_eq!(call(&t.app, req("POST", "/v1/ingest", Some(&u.ingest), Some(m))).await.0, StatusCode::ACCEPTED);
+    }
+    let (s, v) = call(&t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    let fam = &v[0];
+    assert_eq!((fam["network"].as_str(), fam["chat_id"].as_str(), fam["chat_name"].as_str()), (Some("whatsapp"), Some("fam"), Some("FAM")));
+    assert_eq!((fam["count"].as_i64(), fam["unread"].as_i64(), fam["last"]["text"].as_str()), (Some(2), Some(2), Some("at 7")));
+
+    let (s, msgs) = call(&t.app, req("GET", "/v1/messages?network=whatsapp&chat_id=fam", Some(&u.token), None)).await;
+    assert_eq!(s, StatusCode::OK);
+    let texts: Vec<_> = msgs.as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["at 7", "dinner?"]);
+    assert_eq!(call(&t.app, req("GET", "/v1/messages?chat_id=fam", Some(&u.token), None)).await.0, StatusCode::BAD_REQUEST, "chat without network");
+
+    let last = fam["last"]["id"].as_i64().unwrap();
+    let read = json!({"network": "whatsapp", "chat_id": "fam", "last_id": last});
+    assert_eq!(call(&t.app, req("POST", "/v1/conversations/read", Some(&u.token), Some(read))).await.0, StatusCode::NO_CONTENT);
+    let (_, v) = call(&t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
+    assert_eq!(v[0]["unread"], 0);
+
+    assert_eq!(call(&t.app, req("GET", "/v1/conversations?view=hidden", Some(&u.token), None)).await.1, json!([]));
+    assert_eq!(call(&t.app, req("GET", "/v1/conversations?view=junk", Some(&u.token), None)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&t.app, req("GET", "/v1/conversations", Some(&other.token), None)).await.1, json!([]), "per account");
+}
+
+#[tokio::test]
 async fn hidden_view_and_paging() {
     let t = common::app(common::Opts::default());
     let u = common::user(&t, "u@x.io", Policy::Ai).await;

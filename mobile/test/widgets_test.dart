@@ -5,30 +5,39 @@ import 'package:sieve_inbox/src/platform.dart';
 import 'package:sieve_inbox/src/controller.dart';
 import 'package:sieve_inbox/src/models.dart';
 import 'package:sieve_inbox/src/ui/home_screen.dart';
-import 'package:sieve_inbox/src/ui/message_tile.dart';
+import 'package:sieve_inbox/src/ui/chat_screen.dart';
 
 import 'fixtures.dart';
 
 Widget wrap(Widget w) => MaterialApp(home: Scaffold(body: w));
 
 void main() {
-  testWidgets('message tile shows sender, chat, text and AI reason', (tester) async {
+  testWidgets('a bubble in a group shows sender, text and AI reason', (tester) async {
     final hidden = StoredMessage.fromJson(messageJson(3, text: 'BIG SALE', verdict: 'hidden', reason: 'promo'));
     var tapped = false;
-    await tester.pumpWidget(wrap(MessageTile(message: hidden, onAlwaysShow: () => tapped = true)));
+    await tester.pumpWidget(wrap(MessageBubble(message: hidden, showSender: true, onAlwaysShow: () => tapped = true)));
     expect(find.text('Mom'), findsOneWidget);
-    expect(find.textContaining('Family'), findsOneWidget);
     expect(find.text('BIG SALE'), findsOneWidget);
     expect(find.textContaining('promo'), findsOneWidget);
-    await tester.tap(find.byKey(MessageTile.alwaysShowKey));
+    await tester.tap(find.byKey(MessageBubble.alwaysShowKey));
     expect(tapped, isTrue);
   });
 
-  testWidgets('message tile flags messages the AI could not check', (tester) async {
+  testWidgets('a bubble flags messages the AI could not check', (tester) async {
     final j = messageJson(4)..['ai_status'] = 'unavailable';
-    await tester.pumpWidget(wrap(MessageTile(message: StoredMessage.fromJson(j))));
+    await tester.pumpWidget(wrap(MessageBubble(message: StoredMessage.fromJson(j), showSender: false)));
     expect(find.textContaining('not checked'), findsOneWidget);
-    expect(find.byKey(MessageTile.alwaysShowKey), findsNothing);
+    expect(find.text('Mom'), findsNothing, reason: 'a direct chat needs no sender name');
+    expect(find.byKey(MessageBubble.alwaysShowKey), findsNothing);
+  });
+
+  testWidgets('my own message sits on the right', (tester) async {
+    final mine = StoredMessage.fromJson(messageJson(5, text: 'On my way', verdict: 'sent', senderId: 'owner', senderName: 'Owner'));
+    await tester.pumpWidget(wrap(MessageBubble(message: mine, showSender: true)));
+    expect(mine.isOutgoing, isTrue);
+    expect(find.text('Owner'), findsNothing);
+    final box = tester.getRect(find.text('On my way'));
+    expect(box.center.dx, greaterThan(400), reason: 'right side of an 800 px screen');
   });
 
   testWidgets('home: tabs show inbox, hidden, contacts; contact policy can be changed', (tester) async {
@@ -37,12 +46,12 @@ void main() {
     await c.refresh();
     await tester.pumpWidget(MaterialApp(home: HomeScreen(controller: c, onSignOut: () {})));
 
-    expect(find.text('second'), findsOneWidget);
-    expect(find.text('first'), findsOneWidget);
+    expect(find.text('Family'), findsOneWidget);
+    expect(find.text('Mom: second'), findsOneWidget);
 
     await tester.tap(find.text('Hidden'));
     await tester.pumpAndSettle();
-    expect(find.text('SALE'), findsOneWidget);
+    expect(find.text('Mom: SALE'), findsOneWidget);
 
     await tester.tap(find.text('Contacts'));
     await tester.pumpAndSettle();

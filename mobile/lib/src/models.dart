@@ -45,6 +45,9 @@ class StoredMessage {
   /// Came through a connected account (its chat is a bridged room), so it can be answered from the app.
   bool get canReply => chatId.startsWith('!') && chatId.contains(':');
   bool get isHidden => verdict == 'hidden';
+
+  /// Written by the owner from Sieve (a reply), not received.
+  bool get isOutgoing => verdict == 'sent';
   bool get aiUnavailable => aiStatus == 'unavailable';
   DateTime get sentTime => DateTime.fromMillisecondsSinceEpoch(sentAt);
 
@@ -169,6 +172,58 @@ class Settings {
 
   Map<String, dynamic> toJson() =>
       {'default_policy': defaultPolicy.name, 'ai_instructions': aiInstructions, 'ai_context': aiContext};
+}
+
+/// One chat in a folder: its latest message, how many messages, and how many are unread.
+class Conversation {
+  const Conversation({
+    required this.network,
+    required this.chatId,
+    this.chatName,
+    required this.last,
+    required this.count,
+    required this.unread,
+  });
+
+  final String network;
+  final String chatId;
+  final String? chatName;
+  final StoredMessage last;
+  final int count;
+  final int unread;
+
+  String get label => chatName ?? last.chatName ?? last.senderLabel;
+
+  /// A group or channel: messages come from people other than the chat itself.
+  bool get isGroup => label != last.senderLabel && !last.isOutgoing;
+
+  /// The latest message as a one-liner: "You: …" for mine, "Name: …" in groups.
+  String get preview {
+    final text = last.text.replaceAll('\n', ' ');
+    if (last.isOutgoing) return 'You: $text';
+    if (label != last.senderLabel) return '${last.senderLabel}: $text';
+    return text;
+  }
+
+  bool get canReply => last.canReply;
+
+  factory Conversation.fromJson(Map<String, dynamic> j) => Conversation(
+        network: j['network'] as String,
+        chatId: j['chat_id'] as String,
+        chatName: j['chat_name'] as String?,
+        last: StoredMessage.fromJson(j['last'] as Map<String, dynamic>),
+        count: j['count'] as int,
+        unread: j['unread'] as int,
+      );
+
+  Conversation copyWith({StoredMessage? last, int? count, int? unread}) => Conversation(
+        network: network,
+        chatId: chatId,
+        chatName: chatName,
+        last: last ?? this.last,
+        count: count ?? this.count,
+        unread: unread ?? this.unread,
+      );
 }
 
 /// A conversation (direct chat, group or channel) on a network.

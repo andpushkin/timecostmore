@@ -122,9 +122,13 @@ The backend uses about 7 MB of RAM when idle.
 `mobile/` is a Flutter app, so one Dart codebase serves both Android and iOS. It opens on **sign in**: server
 address, email and password (or **Create an account**), **Continue with Google**, or **Try the demo**. Then its tabs:
 
-- **Inbox** (live) and **Hidden** (AI-filtered, with the AI's reason and an "Always show this sender" button).
-  **Reply** answers a message in its chat: it goes out through the connected WhatsApp/Telegram account as you (the
-  account's Matrix user writes into the bridged room). Messages sent in through `/v1/ingest` can't be answered.
+- **Inbox** (live) is a list of chats like a messenger's: avatar, name, latest message, time and unread count, the
+  most recent first. A chat opens as a conversation (bubbles by day, names in groups, your replies on the right)
+  holding only the messages that passed the filter, with a box to answer at the bottom: the reply goes out through
+  the connected WhatsApp/Telegram account as you (the account's Matrix user writes into the bridged room). Chats sent
+  in through `/v1/ingest` can't be answered. Opening a chat marks it read.
+- **Hidden** groups what the AI held back by chat the same way; each message shows the AI's reason and an
+  "Always show this sender" button.
 - **Contacts**: **People** and **Chats** (groups and channels), each set to Default/Allow/AI/Block. A person's rule
   wins over their chat's rule. Each person and chat can also have its own **AI prompt**: when the AI decides, it gets
   the account's instructions (Settings), then the chat's prompt, then the person's (most specific last).
@@ -267,7 +271,10 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `POST /v1/ingest-token` | new forwarder token (the old one stops working) |
 | `GET /v1/messages?view=inbox\|hidden&before=<id>&limit=50` | newest first; page with `before` = last id |
 | `POST /v1/messages/{id}/show` | move a hidden message to the inbox (overrides the AI) |
-| `POST /v1/messages/{id}/reply` | `{"text":"On my way"}`: answer in the message's chat, as you; 204 when sent, 400 for a message not from a connected account or empty/over 4000 characters, 503 while still connecting |
+| `GET /v1/conversations?view=inbox\|hidden` | chats, most recently active first: `{"network","chat_id","chat_name","last":<message>,"count","unread"}` |
+| `GET /v1/messages?network=…&chat_id=…` | one chat's messages (with `view`, `before`, `limit`); the inbox includes your replies (`"verdict":"sent"`) |
+| `POST /v1/conversations/read` | `{"network","chat_id","last_id"}`: read up to that message |
+| `POST /v1/messages/{id}/reply` | `{"text":"On my way"}`: answer in the message's chat, as you; 200 with the stored reply when sent, 400 for a message not from a connected account or empty/over 4000 characters, 503 while still connecting |
 | `GET /v1/stream` | Server-Sent Events: `event: message`, data = message JSON (shown ones only) |
 | `GET /v1/senders`, `GET /v1/chats` | everyone and every chat seen, so you can assign policies |
 | `GET/PUT/DELETE /v1/rules` | `{"scope":"sender"\|"chat","network":"whatsapp","key":"<sender_id or chat_id>","policy":"allow"\|"ai"\|"block"}` |

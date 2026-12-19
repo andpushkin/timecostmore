@@ -2,17 +2,24 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:sieve_inbox/src/demo.dart' show conversationsOf;
 
 Map<String, dynamic> messageJson(int id,
-        {String text = 'hello', String verdict = 'shown', String? reason, String chatId = '!room:hs'}) =>
+        {String text = 'hello',
+        String verdict = 'shown',
+        String? reason,
+        String chatId = '!room:hs',
+        String chatName = 'Family',
+        String senderId = '@whatsapp_1:hs',
+        String senderName = 'Mom'}) =>
     {
       'id': id,
       'network': 'whatsapp',
       'external_id': 'e$id',
       'chat_id': chatId,
-      'chat_name': 'Family',
-      'sender_id': '@whatsapp_1:hs',
-      'sender_name': 'Mom',
+      'chat_name': chatName,
+      'sender_id': senderId,
+      'sender_name': senderName,
       'text': text,
       'sent_at': 1700000000000,
       'verdict': verdict,
@@ -33,7 +40,10 @@ class FakeBackend {
 
   /// Replies sent: {'id': message id, 'text': ...}.
   final replies = <Map<String, dynamic>>[];
-  int replyStatus = 204;
+  int replyStatus = 200;
+
+  /// Read up to, per "network|chat_id" (POST /v1/conversations/read).
+  final reads = <String, int>{};
 
   /// A server from before contact prompts: /v1/prompts is 404.
   bool noPrompts = false;
@@ -175,7 +185,22 @@ class FakeBackend {
             final before = int.tryParse(q['before'] ?? '');
             final limit = int.tryParse(q['limit'] ?? '') ?? 50;
             final all = q['view'] == 'hidden' ? hidden : inbox;
-            return _json(200, all.where((m) => before == null || (m['id'] as int) < before).take(limit).toList());
+            final chat = q['chat_id'];
+            return _json(
+                200,
+                all
+                    .where((m) => before == null || (m['id'] as int) < before)
+                    .where((m) => chat == null || (m['chat_id'] == chat && m['network'] == q['network']))
+                    .take(limit)
+                    .toList());
+          case 'GET /v1/conversations':
+            final hiddenView = req.url.queryParameters['view'] == 'hidden';
+            return _json(200, conversationsOf(hiddenView ? hidden : inbox, hiddenView ? null : reads));
+          case 'POST /v1/conversations/read':
+            final b = jsonDecode(body) as Map<String, dynamic>;
+            final k = '${b['network']}|${b['chat_id']}';
+            reads[k] = [reads[k] ?? 0, b['last_id'] as int].reduce((a, b) => a > b ? a : b);
+            return http.StreamedResponse(const Stream.empty(), 204);
           case 'GET /v1/senders':
             return _json(200, [
               {'network': 'whatsapp', 'sender_id': '@whatsapp_1:hs', 'display_name': 'Mom', 'last_seen': 1, 'message_count': 3, 'blocked_count': 0}
@@ -211,9 +236,17 @@ class FakeBackend {
         }
         final reply = RegExp(r'^/v1/messages/(\d+)/reply$').firstMatch(path);
         if (req.method == 'POST' && reply != null) {
-          if (replyStatus != 204) return _json(replyStatus, {'error': 'The reply could not be sent; try again'});
-          replies.add({'id': int.parse(reply.group(1)!), 'text': (jsonDecode(body) as Map<String, dynamic>)['text']});
-          return http.StreamedResponse(const Stream.empty(), 204);
+          if (replyStatus != 200) return _json(replyStatus, {'error': 'The reply could not be sent; try again'});
+          final id = int.parse(reply.group(1)!);
+          final text = (jsonDecode(body) as Map<String, dynamic>)['text'] as String;
+          replies.add({'id': id, 'text': text});
+          final to = [...inbox, ...hidden].firstWhere((m) => m['id'] == id);
+          final newest = [...inbox, ...hidden].map((m) => m['id'] as int).fold(0, (a, b) => a > b ? a : b);
+          final sent = messageJson(newest + 1,
+              text: text, verdict: 'sent', chatId: to['chat_id'] as String, senderId: 'owner', senderName: 'Owner')
+            ..['ai_status'] = 'none';
+          inbox.insert(0, sent);
+          return _json(200, sent);
         }
         final show = RegExp(r'^/v1/messages/(\d+)/show$').firstMatch(path);
         if (req.method == 'POST' && show != null) {

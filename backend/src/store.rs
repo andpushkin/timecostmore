@@ -72,6 +72,11 @@ CREATE TABLE IF NOT EXISTS senders (
     blocked_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, network, sender_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chat_reads (
+    account_id INTEGER NOT NULL, network TEXT NOT NULL, chat_id TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL,
+    PRIMARY KEY (account_id, network, chat_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS chats (
     account_id INTEGER NOT NULL, network TEXT NOT NULL, chat_id TEXT NOT NULL,
     name TEXT, last_seen INTEGER NOT NULL,
@@ -118,6 +123,17 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
         ai_reason: r.get(12)?,
         received_at: r.get(13)?,
     })
+}
+
+/// The sender id of messages the owner sent from Sieve.
+pub const OWNER: &str = "owner";
+
+/// The verdicts a folder shows: the inbox is received-and-shown plus what the owner sent.
+fn verdicts_of(view: Verdict) -> [&'static str; 2] {
+    match view {
+        Verdict::Shown | Verdict::Sent => ["shown", "sent"],
+        Verdict::Hidden => ["hidden", "hidden"],
+    }
 }
 
 const MESSAGE_COLS: &str = "id, network, external_id, chat_id, chat_name, sender_id, sender_name, text, sent_at, verdict, policy, ai_status, ai_reason, received_at";
@@ -340,7 +356,7 @@ impl Store {
     /// Moves one of this account's messages to the inbox. None if it has no such message.
     pub fn show_message(&self, id: i64) -> anyhow::Result<Option<StoredMessage>> {
         let conn = self.lock();
-        conn.execute("UPDATE messages SET verdict = 'shown' WHERE id = ?1 AND account_id = ?2", (id, self.account))?;
+        conn.execute("UPDATE messages SET verdict = 'shown' WHERE id = ?1 AND account_id = ?2 AND verdict = 'hidden'", (id, self.account))?;
         Ok(conn
             .query_row(
                 &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1 AND account_id = ?2"),
@@ -370,6 +386,94 @@ impl Store {
         let mut out = rows.map(|r| r.map(|s| s.msg)).collect::<Result<Vec<_>, _>>()?;
         out.reverse();
         Ok(out)
+    }
+
+    /// Chats with messages in `view`, the most recently active first. The inbox also counts what the owner sent.
+    pub fn conversations(&self, view: Verdict, limit: u32) -> anyhow::Result<Vec<Conversation>> {
+        let verdicts = verdicts_of(view);
+        let conn = self.lock();
+        let cols = MESSAGE_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ");
+        let mut stmt = conn.prepare_cached(&format!(
+            "WITH g AS (
+               SELECT network, chat_id, MAX(id) AS last_id, COUNT(*) AS n FROM messages
+               WHERE account_id = ?1 AND verdict IN (?2, ?3) GROUP BY network, chat_id
+             )
+             SELECT {cols}, g.n, COALESCE(c.name, m.chat_name),
+               CASE WHEN ?2 = 'shown' THEN (
+                 SELECT COUNT(*) FROM messages u
+                 WHERE u.account_id = ?1 AND u.network = g.network AND u.chat_id = g.chat_id AND u.verdict = 'shown'
+                   AND u.id > COALESCE((SELECT last_read_id FROM chat_reads r
+                     WHERE r.account_id = ?1 AND r.network = g.network AND r.chat_id = g.chat_id), 0)
+               ) ELSE 0 END
+             FROM g JOIN messages m ON m.id = g.last_id
+             LEFT JOIN chats c ON c.account_id = ?1 AND c.network = g.network AND c.chat_id = g.chat_id
+             ORDER BY g.last_id DESC LIMIT ?4"
+        ))?;
+        let rows = stmt.query_map((self.account, verdicts[0], verdicts[1], limit), |r| {
+            let last = row_to_message(r)?;
+            Ok(Conversation {
+                network: last.msg.network.clone(),
+                chat_id: last.msg.chat_id.clone(),
+                count: r.get(14)?,
+                chat_name: r.get(15)?,
+                unread: r.get(16)?,
+                last,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// One chat's messages in `view`, newest first; the inbox includes what the owner sent.
+    pub fn chat_messages(
+        &self,
+        view: Verdict,
+        network: &str,
+        chat_id: &str,
+        before: Option<i64>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<StoredMessage>> {
+        let verdicts = verdicts_of(view);
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLS} FROM messages WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3
+             AND verdict IN (?4, ?5) AND id < ?6 ORDER BY id DESC LIMIT ?7"
+        ))?;
+        let rows = stmt.query_map(
+            (self.account, network, chat_id, verdicts[0], verdicts[1], before.unwrap_or(i64::MAX), limit),
+            row_to_message,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The owner has read the chat up to message `last_id` (never moves backwards).
+    pub fn mark_read(&self, network: &str, chat_id: &str, last_id: i64) -> anyhow::Result<()> {
+        self.lock().execute(
+            "INSERT INTO chat_reads (account_id, network, chat_id, last_read_id) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (account_id, network, chat_id) DO UPDATE SET last_read_id = MAX(last_read_id, excluded.last_read_id)",
+            (self.account, network, chat_id, last_id),
+        )?;
+        Ok(())
+    }
+
+    /// Stores a reply the owner sent from Sieve (`event_id`: the network's id for it), so it shows in the
+    /// conversation and the AI sees the owner's side. Not a contact, not counted as received.
+    pub fn record_sent(&self, network: &str, chat_id: &str, chat_name: Option<&str>, event_id: &str, text: &str) -> anyhow::Result<StoredMessage> {
+        let m = IncomingMessage {
+            network: network.into(),
+            external_id: event_id.into(),
+            chat_id: chat_id.into(),
+            chat_name: chat_name.map(str::to_owned),
+            sender_id: OWNER.into(),
+            sender_name: Some("Owner".into()),
+            text: text.into(),
+            sent_at: now_ms(),
+        };
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO seen (account_id, network, external_id) VALUES (?1, ?2, ?3)", (self.account, network, event_id))?;
+        let stored = insert_message(&tx, self.account, &m, Verdict::Sent, Policy::Allow, AiStatus::None, None)?;
+        tx.commit()?;
+        Ok(stored)
     }
 
     pub fn list_senders(&self) -> anyhow::Result<Vec<Sender>> {
@@ -659,6 +763,73 @@ mod tests {
         let new = Settings { default_policy: Policy::Allow, ai_instructions: "only urgent".into(), ai_context: 0 };
         s.put_settings(&new).unwrap();
         assert_eq!(s.settings().unwrap(), new);
+    }
+
+    fn put(s: &Store, ext: &str, chat: &str, text: &str, verdict: Verdict) -> i64 {
+        let c = Commit::Message { verdict, policy: Policy::Ai, ai_status: AiStatus::Ok, ai_reason: None };
+        match s.commit(&msg("whatsapp", ext, chat, "a", text), c).unwrap() {
+            Outcome::Stored(m) => m.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn conversations_are_chats_newest_first_with_unread_counts() {
+        let s = Store::open_memory().unwrap();
+        let a1 = put(&s, "1", "!a:hs", "a one", Verdict::Shown);
+        put(&s, "2", "!b:hs", "b one", Verdict::Shown);
+        put(&s, "3", "!a:hs", "a two", Verdict::Shown);
+        put(&s, "4", "!c:hs", "promo", Verdict::Hidden);
+        let mine = s.record_sent("whatsapp", "!a:hs", Some("Chat A"), "$me1", "my answer").unwrap();
+        assert_eq!(mine.verdict, Verdict::Sent);
+
+        let inbox = s.conversations(Verdict::Shown, 50).unwrap();
+        let ids: Vec<_> = inbox.iter().map(|c| c.chat_id.as_str()).collect();
+        assert_eq!(ids, ["!a:hs", "!b:hs"], "newest first; hidden-only chats are not in the inbox");
+        assert_eq!((inbox[0].last.msg.text.as_str(), inbox[0].count, inbox[0].unread), ("my answer", 3, 2));
+        assert_eq!((inbox[1].count, inbox[1].unread), (1, 1));
+
+        s.mark_read("whatsapp", "!a:hs", a1).unwrap();
+        assert_eq!(s.conversations(Verdict::Shown, 50).unwrap()[0].unread, 1, "read up to the first message");
+        s.mark_read("whatsapp", "!a:hs", mine.id).unwrap();
+        s.mark_read("whatsapp", "!a:hs", a1).unwrap();
+        assert_eq!(s.conversations(Verdict::Shown, 50).unwrap()[0].unread, 0, "reading never goes backwards");
+
+        let hidden = s.conversations(Verdict::Hidden, 50).unwrap();
+        assert_eq!((hidden.len(), hidden[0].chat_id.as_str(), hidden[0].last.msg.text.as_str()), (1, "!c:hs", "promo"));
+        assert_eq!(s.conversations(Verdict::Shown, 1).unwrap().len(), 1, "limit");
+        let other = Db::open_memory().unwrap();
+        assert!(other.account(2).conversations(Verdict::Shown, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_chats_messages_include_my_replies_and_page() {
+        let s = Store::open_memory().unwrap();
+        put(&s, "1", "!a:hs", "one", Verdict::Shown);
+        put(&s, "2", "!b:hs", "elsewhere", Verdict::Shown);
+        put(&s, "3", "!a:hs", "hidden one", Verdict::Hidden);
+        s.record_sent("whatsapp", "!a:hs", None, "$me1", "mine").unwrap();
+        put(&s, "4", "!a:hs", "two", Verdict::Shown);
+        let texts = |v, before, limit| -> Vec<String> {
+            s.chat_messages(v, "whatsapp", "!a:hs", before, limit).unwrap().into_iter().map(|m| m.msg.text).collect()
+        };
+        assert_eq!(texts(Verdict::Shown, None, 10), ["two", "mine", "one"], "newest first, with what I sent");
+        assert_eq!(texts(Verdict::Hidden, None, 10), ["hidden one"]);
+        let page = s.chat_messages(Verdict::Shown, "whatsapp", "!a:hs", None, 2).unwrap();
+        assert_eq!(texts(Verdict::Shown, Some(page[1].id), 10), ["one"]);
+    }
+
+    #[test]
+    fn a_sent_reply_is_the_owners_side_of_the_chat() {
+        let s = Store::open_memory().unwrap();
+        put(&s, "1", "!a:hs", "Dinner at 7?", Verdict::Shown);
+        let mine = s.record_sent("whatsapp", "!a:hs", Some("Mom"), "$me1", "On my way").unwrap();
+        assert!(s.is_seen("whatsapp", "$me1").unwrap(), "the bridge echo would be a duplicate");
+        assert_eq!(s.show_message(mine.id).unwrap().unwrap().verdict, Verdict::Sent, "showing only moves hidden messages");
+        let ctx = s.recent_in_chat("whatsapp", "!a:hs", 5).unwrap();
+        assert_eq!(ctx[1].sender_name.as_deref(), Some("Owner"));
+        assert!(s.list_senders().unwrap().iter().all(|x| x.sender_id != OWNER), "the owner is not a contact");
+        assert_eq!(s.list_messages(Verdict::Shown, None, 10).unwrap().len(), 1, "the flat inbox lists received messages");
     }
 
     #[test]

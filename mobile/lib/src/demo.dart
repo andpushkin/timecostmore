@@ -5,6 +5,32 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+/// Groups message JSON (any order) into conversation JSON like GET /v1/conversations: one per chat, the most
+/// recently active first. With [reads] ("network|chat_id" → last read id) the inbox counts unread messages.
+List<Map<String, dynamic>> conversationsOf(Iterable<Map<String, dynamic>> messages, Map<String, int>? reads) {
+  final byChat = <String, List<Map<String, dynamic>>>{};
+  for (final m in messages) {
+    byChat.putIfAbsent('${m['network']}|${m['chat_id']}', () => []).add(m);
+  }
+  final out = [
+    for (final e in byChat.entries)
+      () {
+        final ms = e.value..sort((a, b) => (b['id'] as int).compareTo(a['id'] as int));
+        final readUpTo = reads?[e.key] ?? 0;
+        return <String, dynamic>{
+          'network': ms.first['network'],
+          'chat_id': ms.first['chat_id'],
+          'chat_name': ms.first['chat_name'],
+          'last': ms.first,
+          'count': ms.length,
+          'unread': reads == null ? 0 : ms.where((m) => m['verdict'] == 'shown' && (m['id'] as int) > readUpTo).length,
+        };
+      }()
+  ];
+  out.sort((a, b) => ((b['last'] as Map)['id'] as int).compareTo((a['last'] as Map)['id'] as int));
+  return out;
+}
+
 class _Contact {
   const _Contact(this.network, this.id, this.name, this.chatId, this.chatName);
   final String network;
@@ -84,6 +110,7 @@ class DemoBackend {
   int _nextProcess = 1;
   int _nextId = 1;
   final _messages = <Map<String, dynamic>>[];
+  final _reads = <String, int>{};
   final _rules = <Map<String, dynamic>>[];
   final _prompts = <Map<String, dynamic>>[];
   final _blocked = <String, int>{};
@@ -250,12 +277,22 @@ class DemoBackend {
           for (final e in _logins.entries)
             {'network': e.key, 'name': _networkNames[e.key], 'available': true, 'logins': List<String>.of(e.value)}
         ]);
+      case 'GET /v1/conversations':
+        final hiddenView = q['view'] == 'hidden';
+        return _json(200,
+            conversationsOf(_messages.where((m) => hiddenView ? m['verdict'] == 'hidden' : m['verdict'] != 'hidden'), hiddenView ? null : _reads));
+      case 'POST /v1/conversations/read':
+        final b = jsonDecode(text) as Map<String, dynamic>;
+        final k = '${b['network']}|${b['chat_id']}';
+        _reads[k] = max(_reads[k] ?? 0, b['last_id'] as int);
+        return _empty(204);
       case 'GET /v1/messages':
-        final verdict = q['view'] == 'hidden' ? 'hidden' : 'shown';
+        final verdicts = q['view'] == 'hidden' ? {'hidden'} : {'shown', if (q['chat_id'] != null) 'sent'};
         final before = int.tryParse(q['before'] ?? '');
         final limit = int.tryParse(q['limit'] ?? '') ?? 50;
         final list = _messages
-            .where((m) => m['verdict'] == verdict && (before == null || (m['id'] as int) < before))
+            .where((m) => verdicts.contains(m['verdict']) && (before == null || (m['id'] as int) < before))
+            .where((m) => q['chat_id'] == null || (m['chat_id'] == q['chat_id'] && m['network'] == q['network']))
             .toList()
             .reversed
             .take(limit)
@@ -327,7 +364,24 @@ class DemoBackend {
     }
     final reply = RegExp(r'^/v1/messages/(\d+)/reply$').firstMatch(path);
     if (req.method == 'POST' && reply != null) {
-      return _messages.any((m) => m['id'] == int.parse(reply.group(1)!)) ? _empty(204) : _empty(404);
+      final to = _messages.where((m) => m['id'] == int.parse(reply.group(1)!)).firstOrNull;
+      if (to == null) return _empty(404);
+      final sent = <String, dynamic>{
+        ...to,
+        'id': _nextId++,
+        'external_id': 'demo-sent-$_nextId',
+        'sender_id': 'owner',
+        'sender_name': 'Owner',
+        'text': (jsonDecode(text) as Map<String, dynamic>)['text'],
+        'sent_at': DateTime.now().millisecondsSinceEpoch,
+        'verdict': 'sent',
+        'policy': 'allow',
+        'ai_status': 'none',
+        'ai_reason': null,
+        'received_at': DateTime.now().millisecondsSinceEpoch,
+      };
+      _messages.add(sent);
+      return _json(200, sent);
     }
     final show = RegExp(r'^/v1/messages/(\d+)/show$').firstMatch(path);
     if (req.method == 'POST' && show != null) {

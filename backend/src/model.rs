@@ -34,12 +34,26 @@ pub struct Chat {
     pub message_count: i64,
 }
 
+/// One chat as a conversation: its latest message, how many messages it has, and how many are unread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Conversation {
+    pub network: String,
+    pub chat_id: String,
+    pub chat_name: Option<String>,
+    pub last: StoredMessage,
+    pub count: i64,
+    /// Received messages newer than the last one read (always 0 for the hidden folder).
+    pub unread: i64,
+}
+
 /// Final placement of a stored message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
     Shown,
     Hidden,
+    /// Written by the owner from Sieve (a reply), not received.
+    Sent,
 }
 
 /// Whether the AI was consulted and how it went.
@@ -72,7 +86,7 @@ macro_rules! str_enum {
 
 str_enum!(Policy { Allow => "allow", Ai => "ai", Block => "block" });
 str_enum!(Scope { Sender => "sender", Chat => "chat" });
-str_enum!(Verdict { Shown => "shown", Hidden => "hidden" });
+str_enum!(Verdict { Shown => "shown", Hidden => "hidden", Sent => "sent" });
 str_enum!(AiStatus { None => "none", Ok => "ok", Unavailable => "unavailable" });
 
 /// A message as produced by any connector, before filtering.

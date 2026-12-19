@@ -267,9 +267,14 @@ async fn a_reply_goes_into_the_chats_room_as_the_account() {
     let id = bridged_message(&w, u.id, "!mom:hs");
 
     let (s, v) = call(&w.t.app, req("POST", &format!("/v1/messages/{id}/reply"), Some(&u.token), Some(json!({"text": " On my way "})))).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(s, StatusCode::OK, "{v}");
     let sent = w.mx.lock().unwrap().sent.clone();
     assert_eq!(sent, [("!mom:hs".to_owned(), "Bearer at".to_owned(), json!({"msgtype": "m.text", "body": "On my way"}))]);
+    assert_eq!((v["verdict"].as_str(), v["text"].as_str(), v["chat_id"].as_str()), (Some("sent"), Some("On my way"), Some("!mom:hs")));
+    assert_eq!(v["external_id"], "$sent", "the Matrix event id");
+    // The reply is part of the conversation, newest.
+    let (_, convs) = call(&w.t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
+    assert_eq!(convs[0]["last"]["text"], "On my way");
 }
 
 #[tokio::test]

@@ -100,8 +100,33 @@ class SieveApi {
     return StoredMessage.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
   }
 
-  /// Answers a message in its chat, sent through the connected account as the user.
-  Future<void> reply(int id, String text) => _send('POST', '/v1/messages/$id/reply', body: {'text': text});
+  /// Answers a message in its chat, sent through the connected account as the user. Returns the stored
+  /// reply (null from a server that doesn't store replies).
+  Future<StoredMessage?> reply(int id, String text) async {
+    final r = await _send('POST', '/v1/messages/$id/reply', body: {'text': text});
+    return r.body.isEmpty ? null : StoredMessage.fromJson(_obj(r));
+  }
+
+  /// Chats with messages in [view], most recently active first.
+  Future<List<Conversation>> conversations({Folder view = Folder.inbox}) async =>
+      _list(await _send('GET', '/v1/conversations', query: {'view': view.name})).map(Conversation.fromJson).toList();
+
+  /// One chat's messages in [view], newest first (the inbox includes the owner's replies).
+  Future<List<StoredMessage>> chatMessages(String network, String chatId,
+      {Folder view = Folder.inbox, int? before, int limit = 50}) async {
+    final r = await _send('GET', '/v1/messages', query: {
+      'view': view.name,
+      'network': network,
+      'chat_id': chatId,
+      if (before != null) 'before': '$before',
+      'limit': '$limit',
+    });
+    return _list(r).map(StoredMessage.fromJson).toList();
+  }
+
+  /// The chat has been read up to message [lastId].
+  Future<void> markRead(String network, String chatId, int lastId) =>
+      _send('POST', '/v1/conversations/read', body: {'network': network, 'chat_id': chatId, 'last_id': lastId});
 
   Future<List<Sender>> senders() async => _list(await _send('GET', '/v1/senders')).map(Sender.fromJson).toList();
 

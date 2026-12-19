@@ -27,6 +27,11 @@ impl Pipeline {
     }
 
     /// The account overrides the AI: show a hidden message and push it to live clients.
+    /// Pushes a message to the account's live streams (e.g. a reply it just sent).
+    pub fn publish(&self, account: i64, m: &StoredMessage) {
+        let _ = self.tx.send((account, m.clone()));
+    }
+
     pub fn show(&self, store: &Store, id: i64) -> anyhow::Result<Option<StoredMessage>> {
         let m = store.show_message(id)?;
         if let Some(m) = &m {
