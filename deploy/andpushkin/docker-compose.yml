@@ -29,6 +29,17 @@ services:
     volumes:
       - ./data/whatsapp:/data
 
+  # Telegram bridge (bridgev2), only with COMPOSE_PROFILES=telegram in .env, which telegram.sh/setup.sh write once
+  # the API ID and hash from my.telegram.org are there.
+  mautrix-telegram:
+    image: dock.mau.dev/mautrix/telegram:latest
+    restart: unless-stopped
+    mem_limit: 256m
+    profiles: [telegram]
+    depends_on: [tuwunel]
+    volumes:
+      - ./data/telegram:/data
+
   sieve:
     image: timecostmore-sieve:latest   # built on this server by autodeploy.sh
     restart: unless-stopped

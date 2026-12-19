@@ -208,9 +208,11 @@ its Docker network.
 - **Secrets** are generated on the server on first deploy and stay in `~/timecostmore/.env` (mode 600). The AI filter
   needs `ANTHROPIC_API_KEY`: add it to that file and run `docker compose up -d sieve` in `~/timecostmore`.
 - **Settings**: `docker compose exec sieve sieve config show|set …` in `~/timecostmore`.
-- **Telegram** is not deployed yet: the bridge needs an API ID and hash from my.telegram.org. Add a
-  `mautrix-telegram` service and its steps to `setup.sh` like WhatsApp's, and a `[[bridges]]` entry with
-  `sieve config set bridges …`.
+- **Telegram** runs once the bridge has an API ID and hash: at https://my.telegram.org → API development tools, create
+  an app (platform "Other") and, in `~/timecostmore` on the server, run `sh telegram.sh` and enter its api_id and
+  api_hash. That stores them in `.env` (with `COMPOSE_PROFILES=telegram`, which starts the `mautrix-telegram` service),
+  and `setup.sh` configures and registers the bridge and adds Telegram to sieve's `bridges`. One API app serves every
+  account; each person connects their own Telegram in the app (phone number and code, 2FA password, or QR code).
 - Cloudflare proxies both names and ends a request after 100 s; the app treats that (HTTP 524) during a QR wait as
   "still waiting" and asks again.
 
