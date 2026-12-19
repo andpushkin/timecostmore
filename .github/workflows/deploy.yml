@@ -1,9 +1,11 @@
 name: Deploy
 
-# Tells the andpushkin.com server to pull main and build it. The build runs on the server
-# (deploy/andpushkin/autodeploy.sh), so this job takes seconds of Actions time.
+# After CI has built and published main's images, tells the andpushkin.com server to deploy them: it pulls the
+# web site image, then the backend image, then replaces both (deploy/andpushkin/autodeploy.sh).
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
@@ -15,6 +17,10 @@ concurrency:
 
 jobs:
   trigger:
+    # Only main pushes whose CI passed (workflow_run also fires for failed runs and for pull requests).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

@@ -1,8 +1,12 @@
 name: CI
 
-# Manual only: this private project builds and deploys on its own server (deploy/andpushkin/autodeploy.sh), so
-# GitHub Actions minutes are spent only when someone runs this by hand (Actions → CI → Run workflow).
+# Tests and builds every push and pull request (free on a public repository). Deploying is separate: the server
+# builds and deploys main itself (deploy.yml only starts it; deploy/andpushkin/autodeploy.sh).
 on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -77,6 +81,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The server at andpushkin.com deploys these two images (deploy.yml, deploy/andpushkin/autodeploy.sh): first
+      # the web site, then the backend, each tagged with the full commit (sha-<40 hex>).
+      - name: Web site image tags
+        id: webmeta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/sieve-web
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,format=long
+
+      - name: Build (and on push, publish) web site image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          target: web-site
+          build-args: SIEVE_SERVER=https://timecostmorebackend.andpushkin.com
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.webmeta.outputs.tags }}
+          labels: ${{ steps.webmeta.outputs.labels }}
+          cache-from: type=gha,scope=backend
+
       - name: Image tags
         id: meta
         uses: docker/metadata-action@v5
@@ -86,6 +114,7 @@ jobs:
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=sha
+            type=sha,format=long
 
       - name: Build (and on push, publish) runtime image
         uses: docker/build-push-action@v6

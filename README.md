@@ -53,9 +53,8 @@ To run any Flutter command without installing Flutter: `mobile/flutterw flutter 
 
 ### CI (GitHub Actions)
 
-`.github/workflows/ci.yml` runs only when started by hand (Actions → CI → Run workflow), so this private project
-spends almost no Actions minutes: on a push only the seconds-long `Deploy` trigger runs, and the server builds
-(see "Deploy to andpushkin.com"). The manual CI:
+`.github/workflows/ci.yml` runs on every push to `main`, on version tags and on pull requests (and by hand). It
+tests and builds; it doesn't deploy: the server builds and deploys `main` itself (see "Deploy to andpushkin.com").
 
 | Job | What |
 |---|---|
@@ -181,22 +180,24 @@ and the web app (nginx, built with `SIEVE_SERVER` = the backend address; the bac
 it). Caddy and TLS come from the `andpushkin` repo, whose `caddy/Caddyfile` routes both names to these containers over
 its Docker network.
 
-- **Deploy**: push to `main`. The GitHub workflow `Deploy` (`.github/workflows/deploy.yml`, a few seconds of
-  Actions time) makes one SSH call that starts `timecostmore-deploy.service` on the server; the server pulls `main`
-  with the GitHub token in its `~/.netrc` and builds both images itself, one at a time: first the web app, then the
-  backend; only then are both replaced (`setup.sh`) and `/healthz` checked. A failed build isn't retried until `main` moves; the previous version keeps
-  serving. A timer also checks every 10 minutes, in case a push event is lost.
+- **Deploy**: push to `main`. CI (`.github/workflows/ci.yml`) tests, then builds and publishes the web site image
+  `ghcr.io/andpushkin/sieve-web` and then the backend image `ghcr.io/andpushkin/sieve`, both tagged
+  `sha-<commit>`. When CI passes, the `Deploy` workflow makes one SSH call that starts
+  `timecostmore-deploy.service`; the server (`deploy/andpushkin/autodeploy.sh`) pulls the web site image, then the
+  backend image, and only then replaces both (`setup.sh`) and checks `/healthz`. If CI failed there are no images,
+  and the previous version keeps serving. A timer also checks every 10 minutes, in case an event is lost.
   Log: `journalctl -u timecostmore-deploy -f` on the server; live commit: `~/timecostmore/.deployed`.
-- **Memory**: the server has 951 MB of RAM and swaps only to zram (2.8 GB, zstd, `/etc/systemd/zram-generator.conf`
-  with `zram-size = ram * 3`; `vm.swappiness=180`; no disk swap). Flutter web peaks at about 1.8 GB, which zram makes
-  room for; Rust is built with one job, no LTO and 16 codegen units, which fits in 700 MB (the default release
-  profile needs about 1.3 GB). Measured: a heap cap (`DART_VM_OPTIONS`) or `--dart2js-optimization=O1` doesn't lower
-  Flutter's peak.
+- **The server builds nothing**: it is a free Oracle micro VM with 951 MB of RAM and a throttled CPU (74 % steal
+  under load). Building there took over 3 hours and slowed the other sites; the same build takes minutes on GitHub.
+  It swaps only to zram (2.8 GB, zstd, `/etc/systemd/zram-generator.conf` with `zram-size = ram * 3`;
+  `vm.swappiness=180`; no disk swap). For a build on a small machine, the backend Dockerfile takes
+  `CARGO_BUILD_JOBS=1`, `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` (Rust then
+  fits in 700 MB instead of ~1.3 GB); Flutter web needs ~1.8 GB whatever the flags.
 - **Pause**: `echo reason > ~/timecostmore/.paused` stops deploys (the live site keeps running); delete it to resume.
 - **Trigger key**: secret `DEPLOY_TRIGGER_KEY`; its public half is in the server's `~/.ssh/authorized_keys` with
   `command="sudo systemctl start --no-block timecostmore-deploy.service",restrict`, so it can do nothing else.
-- **One-time install** (done on ssh.andpushkin.com): put a GitHub token in the server's `~/.netrc`, copy
-  `deploy/andpushkin/install.sh` there and run it (clones into `~/timecostmore/src`, installs the service and timer).
+- **One-time install** (done on ssh.andpushkin.com): copy `deploy/andpushkin/install.sh` there and run it (clones
+  the repository into `~/timecostmore/src`, installs the service and timer).
 - **Secrets** are generated on the server on first deploy and stay in `~/timecostmore/.env` (mode 600). The AI filter
   needs `ANTHROPIC_API_KEY`: add it to that file and run `docker compose up -d sieve` in `~/timecostmore`.
 - **Settings**: `docker compose exec sieve sieve config show|set …` in `~/timecostmore`.
@@ -210,7 +211,9 @@ its Docker network.
 
 In Google Cloud Console, create an OAuth client of type **Web application** with the redirect URI
 `{public_url}/v1/auth/google/callback`. Put its client ID in `[auth.google] client_id` and its secret in
-`SIEVE_GOOGLE_CLIENT_SECRET`. The same client serves the web app and the phone apps. An email that already has a
+`SIEVE_GOOGLE_CLIENT_SECRET`. The same client serves the web app and the phone apps. On the andpushkin.com server
+(redirect URI `https://timecostmorebackend.andpushkin.com/v1/auth/google/callback`), in `~/timecostmore`:
+`sh google-signin.sh <client id>` asks for the secret, stores both and restarts sieve. An email that already has a
 password account can't sign in with Google (so nobody can take over an account by registering its address with
 Google first); there's no email verification for password accounts, so set `registration = false` once everyone is in.
 
@@ -255,4 +258,6 @@ option, E2EE Matrix rooms, media, replying, and conversation context for the AI.
 
 ## License
 
-Proprietary, all rights reserved: see [LICENSE](LICENSE).
+Copyright (C) 2026 Andrei Pushkin. Sieve is free software under the GNU Affero General Public License, version 3
+(`AGPL-3.0-only`): see [LICENSE](LICENSE). If you run a modified version as a network service, you must offer its
+users the source code of that version.
