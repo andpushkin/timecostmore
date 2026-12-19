@@ -7,6 +7,7 @@ import 'api.dart';
 import 'models.dart';
 import 'notifier.dart';
 import 'platform.dart';
+import 'push.dart';
 
 /// Inserts [m] keeping the list sorted by id, newest first; ignores duplicates.
 List<StoredMessage> mergeNewest(List<StoredMessage> list, StoredMessage m) {
@@ -35,7 +36,40 @@ class ChatThread {
 
 /// App state: chats in the inbox and hidden folder, the open chat, contacts with their policies, and settings.
 class InboxController extends ChangeNotifier {
-  InboxController(this.api, {Notifier? notifier}) : notifier = notifier ?? defaultNotifier();
+  InboxController(this.api, {Notifier? notifier, PushService? push})
+      : notifier = notifier ?? defaultNotifier(),
+        push = push ?? defaultPush();
+
+  /// This phone's push notifications (Android).
+  final PushService push;
+  PushStatus pushStatus = PushStatus.none;
+
+  /// The token this phone registered with the server, to remove on signing out.
+  String? _pushToken;
+  bool _pushTried = false;
+
+  /// Registers this phone for push, if the platform and the server have it (not in a read-only view).
+  Future<void> setUpPush() async {
+    if (!push.supported || readOnly) return;
+    pushStatus = PushStatus.starting;
+    _notify();
+    try {
+      final config = await api.pushConfig();
+      if (config == null) {
+        pushStatus = PushStatus.serverOff;
+      } else if (!await push.askPermission()) {
+        pushStatus = PushStatus.blocked;
+      } else {
+        final token = await push.token(config);
+        await api.addPushToken(token);
+        _pushToken = token;
+        pushStatus = PushStatus.on;
+      }
+    } catch (_) {
+      pushStatus = PushStatus.failed;
+    }
+    _notify();
+  }
 
   /// Shows what the server says deserves a notification (each chat's "Notify" setting).
   final Notifier notifier;
@@ -201,6 +235,14 @@ class InboxController extends ChangeNotifier {
 
   /// Ends this session on the server (best effort: the app forgets the token either way).
   Future<void> signOut() async {
+    final token = _pushToken;
+    if (token != null) {
+      _pushToken = null;
+      try {
+        await api.removePushToken(token);
+        await push.deleteToken();
+      } catch (_) {}
+    }
     try {
       await api.logout();
     } catch (_) {}
@@ -432,6 +474,10 @@ class InboxController extends ChangeNotifier {
     while (!_disposed) {
       await refresh();
       if (unauthorized || _disposed) return;
+      if (!_pushTried && error == null) {
+        _pushTried = true;
+        unawaited(setUpPush());
+      }
       try {
         await runLiveOnce();
         backoff = 1;

@@ -59,3 +59,8 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // Push notifications. Started from code with settings from the Sieve server (no google-services.json).
+    implementation("com.google.firebase:firebase-messaging:24.1.0")
+}

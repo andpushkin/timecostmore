@@ -6,6 +6,7 @@ import 'dart:js_interop_unsafe';
 import 'package:web/web.dart' as web;
 
 import 'notifier.dart';
+import 'push.dart';
 
 http.Client defaultHttpClient() => FetchClient(mode: RequestMode.cors);
 
@@ -65,3 +66,6 @@ class BrowserNotifier implements Notifier {
 }
 
 Notifier defaultNotifier() => BrowserNotifier();
+
+/// The web app notifies through the browser while it is open (see [BrowserNotifier]); no push.
+PushService defaultPush() => const NoPush();

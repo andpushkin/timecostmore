@@ -215,7 +215,17 @@ async fn serve(db_path: &str, import: Option<&str>) -> anyhow::Result<()> {
         }
     });
 
-    let mut app = router(AppState { db, pipeline, auth, networks });
+    // Push notifications to the Android app, when Firebase is set up.
+    let push = match sieve::push::from_env(|k| std::env::var(k).ok())? {
+        Some((fcm, app)) => {
+            tracing::info!(project = %app.project_id, "push notifications enabled (Firebase)");
+            tokio::spawn(Arc::new(fcm).run(db.clone(), pipeline.subscribe()));
+            Some(Arc::new(app))
+        }
+        None => None,
+    };
+
+    let mut app = router(AppState { db, pipeline, auth, networks, push });
     match cfg.web_root.as_deref().map(std::path::Path::new) {
         Some(root) if root.join("index.html").is_file() => {
             tracing::info!(root = %root.display(), "serving web app at /");

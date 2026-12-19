@@ -67,6 +67,7 @@ async fn viewing_another_account_changes_nothing() {
         ("POST", format!("/v1/messages/{id}/reply"), Some(json!({"text": "sent as them"}))),
         ("POST", "/v1/conversations/read".to_owned(), Some(json!({"network": "whatsapp", "chat_id": "c", "last_id": 1}))),
         ("PUT", "/v1/chat-settings".to_owned(), Some(json!({"network": "whatsapp", "chat_id": "c", "digest_hours": 1, "notify": "all"}))),
+        ("POST", "/v1/push-tokens".to_owned(), Some(json!({"token": "viewer-phone", "platform": "android"}))),
         ("POST", "/v1/ingest-token".to_owned(), None),
         ("POST", "/v1/networks/whatsapp/login/start/qr".to_owned(), None),
         ("DELETE", "/v1/networks/whatsapp/logins/777".to_owned(), None),

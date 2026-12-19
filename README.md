@@ -22,7 +22,8 @@ set per chat) the AI writes a short summary of what was said and rates its urgen
 checking each message. Every chat also has a **notify** level: every message, medium and high urgency, high only, or
 never (defaults: direct chats every message, groups high only). Messages waiting for a summary never notify on their
 own. Whether a chat is a group comes from the bridge (`com.beeper.room_type`), else from its messages.
-Notifications show in the web app while it is open (browser notifications); the phone apps need push (roadmap).
+Notifications show in the web app while it is open (browser notifications) and arrive on Android as push
+notifications (Firebase), even with the app closed.
 
 Design and research: [`docs/superpowers/specs/2026-12-18-sieve-message-filter-design.md`](docs/superpowers/specs/2026-12-18-sieve-message-filter-design.md).
 
@@ -250,6 +251,20 @@ In Google Cloud Console, create an OAuth client of type **Web application** with
 password account can't sign in with Google (so nobody can take over an account by registering its address with
 Google first); there's no email verification for password accounts, so set `registration = false` once everyone is in.
 
+### Push notifications (Android)
+
+The Android app gets pushes through Firebase Cloud Messaging, even when it is closed. Whatever passes a chat's
+"notify" setting is pushed (a group message waiting for its summary isn't; the summary may be); a newer
+notification for a chat replaces the older one. The app has no Firebase file built in: it fetches the settings from
+the server after sign-in, asks Android for permission to notify, and registers the phone. Signing out unregisters it.
+Notification text (chat name, sender, message or summary) passes through Google's servers.
+
+To turn it on, in the Firebase console create a project, add an Android app with package `app.sieve.sieve_inbox`,
+download its `google-services.json`, and under Project settings > Service accounts generate a private key. Then, on
+the server: `sh firebase.sh service-account.json google-services.json` (both go into `.env` as
+`SIEVE_FCM_SERVICE_ACCOUNT` and `SIEVE_FCM_GOOGLE_SERVICES`, the JSON or base64 of it). Without them the server
+answers `GET /v1/push/config` with 404 and the app says push is off.
+
 ### Super account
 
 A super account signs in with email and password and can list every account and open any of them **read-only**
@@ -283,6 +298,8 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `GET /v1/messages?network=…&chat_id=…` | one chat's messages (with `view`, `before`, `limit`); the inbox includes your replies (`"verdict":"sent"`) |
 | `POST /v1/conversations/read` | `{"network","chat_id","last_id"}`: read up to that message |
 | `POST /v1/messages/{id}/reply` | `{"text":"On my way"}`: answer in the message's chat, as you; 200 with the stored reply when sent, 400 for a message not from a connected account or empty/over 4000 characters, 503 while still connecting |
+| `GET /v1/push/config` | Firebase settings for the Android app `{"api_key","app_id","sender_id","project_id"}`; 404 when the server doesn't push |
+| `POST /v1/push-tokens`, `DELETE /v1/push-tokens` | `{"token","platform":"android"}`: this phone gets pushes for the account / stops |
 | `GET /v1/stream` | Server-Sent Events: `event: message` (message JSON) and `event: digest` (a new summary); each has `"notify"`: whether it deserves a notification under the chat's setting |
 | `GET /v1/senders`, `GET /v1/chats` | everyone and every chat seen, so you can assign policies |
 | `GET/PUT/DELETE /v1/rules` | `{"scope":"sender"\|"chat","network":"whatsapp","key":"<sender_id or chat_id>","policy":"allow"\|"ai"\|"block"}` |
@@ -313,7 +330,7 @@ are shown, marked "AI filter unavailable"). `provider = "anthropic"` or `"openro
 
 ## Roadmap
 
-Push notifications to the phone apps (FCM or UnifiedPush/ntfy), native Rust connectors (`whatsapp-rust`, `grammers`)
+Push notifications on iOS (APNs), native Rust connectors (`whatsapp-rust`, `grammers`)
 as a no-bridge option, E2EE Matrix rooms, media.
 
 ## License

@@ -47,6 +47,10 @@ class FakeBackend {
 
   /// Per "network|chat_id": settings saved (PUT /v1/chat-settings) and the latest summary.
   final chatSettings = <String, Map<String, dynamic>>{};
+
+  /// Firebase settings the server hands out (null: no push on this server), and phones registered.
+  Map<String, dynamic>? pushConfig;
+  final pushTokens = <String>[];
   final digests = <String, Map<String, dynamic>>{};
 
   /// A server from before contact prompts: /v1/prompts is 404.
@@ -201,6 +205,15 @@ class FakeBackend {
             final hiddenView = req.url.queryParameters['view'] == 'hidden';
             return _json(200,
                 conversationsOf(hiddenView ? hidden : inbox, hiddenView ? null : reads, settings: chatSettings, digests: digests));
+          case 'GET /v1/push/config':
+            return pushConfig == null ? _json(404, {'error': 'Push notifications are not set up on this server'}) : _json(200, pushConfig!);
+          case 'POST /v1/push-tokens':
+            if (readOnly) return _json(403, {'error': 'Read-only'});
+            pushTokens.add((jsonDecode(body) as Map<String, dynamic>)['token'] as String);
+            return http.StreamedResponse(const Stream.empty(), 204);
+          case 'DELETE /v1/push-tokens':
+            pushTokens.remove((jsonDecode(body) as Map<String, dynamic>)['token']);
+            return http.StreamedResponse(const Stream.empty(), 204);
           case 'PUT /v1/chat-settings':
             final b = jsonDecode(body) as Map<String, dynamic>;
             if (readOnly) return _json(403, {'error': 'Read-only'});

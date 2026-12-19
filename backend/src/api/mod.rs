@@ -28,6 +28,8 @@ pub struct AppState {
     pub pipeline: Arc<Pipeline>,
     pub auth: Arc<AuthService>,
     pub networks: Arc<Networks>,
+    /// Firebase settings the Android app registers with; None: push is off.
+    pub push: Option<Arc<crate::push::AndroidApp>>,
 }
 
 /// The signed-in account, put in request extensions by [`require_session`].
@@ -54,6 +56,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/rules", get(list_rules).put(put_rule).delete(delete_rule))
         .route("/v1/prompts", get(list_prompts).put(put_prompt))
         .route("/v1/chat-settings", axum::routing::put(put_chat_settings))
+        .route("/v1/push/config", get(push_config))
+        .route("/v1/push-tokens", post(add_push_token).delete(remove_push_token))
         .route("/v1/settings", get(get_settings).put(put_settings))
         .route("/v1/admin/accounts", get(auth::admin_accounts))
         .route("/v1/admin/accounts/{id}/view", post(auth::admin_view))
@@ -253,30 +257,56 @@ async fn stream(State(s): State<AppState>, Extension(me): Extension<Session>) ->
 }
 
 /// A live event as the client gets it, with `notify`: whether it deserves a notification under the
-/// chat's setting. A group message waiting for its summary doesn't; the summary may.
+/// chat's setting (see [`crate::push::notification`]).
 fn live_event(store: &Store, ev: crate::pipeline::LiveEvent) -> Option<Event> {
     use crate::pipeline::LiveEvent;
-    let (name, network, chat, urgency, notifiable, mut v) = match ev {
-        LiveEvent::Message(m) => (
-            "message",
-            m.msg.network.clone(),
-            m.msg.chat_id.clone(),
-            m.urgency,
-            m.verdict == Verdict::Shown && m.ai_status != AiStatus::Digest,
-            serde_json::to_value(&m).ok()?,
-        ),
-        LiveEvent::Digest(d) => ("digest", d.network.clone(), d.chat_id.clone(), Some(d.urgency), true, serde_json::to_value(&d).ok()?),
+    let notify = match crate::push::notification(store, &ev) {
+        Ok(p) => p.is_some(),
+        Err(e) => {
+            tracing::warn!(error = %e, "chat settings unavailable; not notifying");
+            false
+        }
     };
-    let notify = notifiable
-        && match store.chat_settings(&network, &chat) {
-            Ok(c) => c.notify.allows(urgency),
-            Err(e) => {
-                tracing::warn!(error = %e, "chat settings unavailable; not notifying");
-                false
-            }
-        };
+    let (name, mut v) = match ev {
+        LiveEvent::Message(m) => ("message", serde_json::to_value(&m).ok()?),
+        LiveEvent::Digest(d) => ("digest", serde_json::to_value(&d).ok()?),
+    };
     v["notify"] = notify.into();
     Event::default().event(name).json_data(&v).ok()
+}
+
+/// What the Android app needs to register with Firebase; 404 when this server doesn't push.
+async fn push_config(State(s): State<AppState>) -> ApiResult<Json<crate::push::AndroidApp>> {
+    match &s.push {
+        Some(app) => Ok(Json(app.as_ref().clone())),
+        None => Err(ApiError(StatusCode::NOT_FOUND, "Push notifications are not set up on this server".into())),
+    }
+}
+
+#[derive(Deserialize)]
+struct PushToken {
+    token: String,
+    #[serde(default)]
+    platform: Option<String>,
+}
+
+/// Registers this device for push notifications (`{"token","platform":"android"}`).
+async fn add_push_token(Extension(me): Extension<Session>, Json(t): Json<PushToken>) -> ApiResult<StatusCode> {
+    if t.token.trim().is_empty() || t.token.len() > 4096 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "token is required".into()));
+    }
+    let platform = t.platform.as_deref().unwrap_or("android");
+    if platform != "android" {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "only Android devices can register for push".into()));
+    }
+    me.store.add_push_token(t.token.trim(), platform)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// This device stops getting pushes (e.g. on signing out).
+async fn remove_push_token(Extension(me): Extension<Session>, Json(t): Json<PushToken>) -> ApiResult<StatusCode> {
+    me.store.remove_push_token(t.token.trim())?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Sets how the AI treats one chat (each message, or a summary every 1, 2 or 4 hours) and when it notifies.

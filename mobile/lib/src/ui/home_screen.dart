@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../api.dart';
 import '../controller.dart';
 import '../models.dart';
+import '../push.dart';
 import 'accounts_screen.dart';
 import 'chat_screen.dart';
 
@@ -20,6 +21,7 @@ class HomeScreen extends StatefulWidget {
   static const instructionsKey = Key('ai-instructions');
   static const forwarderKey = Key('forwarder-token');
   static const notificationsKey = Key('notifications');
+  static const pushKey = Key('push');
   static const promptKey = Key('contact-prompt');
   static const contextKey = Key('ai-context');
 
@@ -531,6 +533,20 @@ class _SettingsTabState extends State<_SettingsTab> {
             child: const Text('Save'),
           ),
           const Divider(height: 48),
+          if (c.push.supported)
+            ListenableBuilder(
+              listenable: c,
+              builder: (context, _) => ListTile(
+                key: HomeScreen.pushKey,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(c.pushStatus == PushStatus.on ? Icons.notifications_active : Icons.notifications_off),
+                title: const Text('Push notifications'),
+                subtitle: Text(c.pushStatus.label),
+                trailing: c.pushStatus == PushStatus.blocked || c.pushStatus == PushStatus.failed
+                    ? TextButton(onPressed: c.setUpPush, child: const Text('Try again'))
+                    : null,
+              ),
+            ),
           if (c.notifier.supported)
             ListTile(
               key: HomeScreen.notificationsKey,

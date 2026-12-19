@@ -1203,6 +1203,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

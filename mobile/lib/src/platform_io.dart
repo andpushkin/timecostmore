@@ -1,9 +1,12 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/services.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
 import 'notifier.dart';
+import 'push.dart';
 
 http.Client defaultHttpClient() => http.Client();
 
@@ -36,3 +39,28 @@ Future<String?> googleSignIn(String startUrl, String verifier) async {
 
 /// The phone apps get notifications through push from the server (not yet); none from the app itself.
 Notifier defaultNotifier() => const NoNotifier();
+
+/// Android gets pushes through Firebase (native code in MainActivity, channel "sieve/push"); iOS not yet.
+PushService defaultPush() => Platform.isAndroid ? const AndroidPush() : const NoPush();
+
+class AndroidPush implements PushService {
+  const AndroidPush();
+
+  static const _channel = MethodChannel('sieve/push');
+
+  @override
+  bool get supported => true;
+
+  @override
+  Future<bool> askPermission() async => await _channel.invokeMethod<bool>('askPermission') ?? false;
+
+  @override
+  Future<String> token(PushConfig config) async {
+    final t = await _channel.invokeMethod<String>('token', config.toChannelArgs());
+    if (t == null || t.isEmpty) throw PlatformException(code: 'token', message: 'Firebase gave no token');
+    return t;
+  }
+
+  @override
+  Future<void> deleteToken() => _channel.invokeMethod<void>('deleteToken');
+}

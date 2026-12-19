@@ -105,6 +105,10 @@ CREATE TABLE IF NOT EXISTS digests (
     to_id INTEGER NOT NULL, summary TEXT NOT NULL, urgency TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS digests_chat ON digests (account_id, network, chat_id, id DESC);
+CREATE TABLE IF NOT EXISTS push_tokens (
+    token TEXT PRIMARY KEY, account_id INTEGER NOT NULL, platform TEXT NOT NULL, updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS push_tokens_account ON push_tokens (account_id);
 "#;
 
 const SETTINGS_KEY: &str = "settings";
@@ -295,6 +299,12 @@ impl Db {
         )?;
         let rows = stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Forgets a device Firebase says is gone.
+    pub fn forget_push_token(&self, token: &str) -> anyhow::Result<()> {
+        self.lock().execute("DELETE FROM push_tokens WHERE token = ?1", [token])?;
+        Ok(())
     }
 
     /// Deletes hidden messages (of every account) received before `cutoff_ms`. Shown messages are kept.
@@ -552,6 +562,38 @@ impl Store {
         let mut msgs = rows.map(|r| r.map(|s| s.msg)).collect::<Result<Vec<_>, _>>()?;
         msgs.reverse();
         Ok((msgs.clone(), total - msgs.len(), last_id))
+    }
+
+    /// The chat's name as last known (from the network), if any.
+    pub fn chat_label(&self, network: &str, chat_id: &str) -> anyhow::Result<Option<String>> {
+        let name: Option<Option<String>> = self
+            .lock()
+            .query_row("SELECT name FROM chats WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3", (self.account, network, chat_id), |r| r.get(0))
+            .optional()?;
+        Ok(name.flatten())
+    }
+
+    /// Registers a device for push notifications. A device belongs to the account that registered it last.
+    pub fn add_push_token(&self, token: &str, platform: &str) -> anyhow::Result<()> {
+        self.lock().execute(
+            "INSERT INTO push_tokens (token, account_id, platform, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (token) DO UPDATE SET account_id = excluded.account_id, platform = excluded.platform, updated_at = excluded.updated_at",
+            (token, self.account, platform, now_ms()),
+        )?;
+        Ok(())
+    }
+
+    /// Stops pushing to one of this account's devices (e.g. it signed out).
+    pub fn remove_push_token(&self, token: &str) -> anyhow::Result<()> {
+        self.lock().execute("DELETE FROM push_tokens WHERE token = ?1 AND account_id = ?2", (token, self.account))?;
+        Ok(())
+    }
+
+    pub fn push_tokens(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached("SELECT token FROM push_tokens WHERE account_id = ?1 ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([self.account], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Chats with messages waiting for a summary, the longest-waiting first.
@@ -1087,6 +1129,24 @@ mod tests {
         assert_eq!(s.latest_digest("whatsapp", "grp").unwrap(), Some(d));
         assert!(db.due_digests(received + 9 * hour).unwrap().is_empty(), "nothing pending any more");
         assert!(s.digest_pending("whatsapp", "grp", 10).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_device_belongs_to_the_account_that_registered_it_last() {
+        let db = Db::open_memory().unwrap();
+        let (a, b) = (db.account(1), db.account(2));
+        a.add_push_token("phone", "android").unwrap();
+        a.add_push_token("tablet", "android").unwrap();
+        b.add_push_token("phone", "android").unwrap();
+        assert_eq!(a.push_tokens().unwrap(), ["tablet"]);
+        assert_eq!(b.push_tokens().unwrap(), ["phone"]);
+        a.remove_push_token("phone").unwrap();
+        assert_eq!(b.push_tokens().unwrap(), ["phone"], "an account can't remove another's device");
+        db.forget_push_token("phone").unwrap();
+        assert!(b.push_tokens().unwrap().is_empty());
+        a.note_chat("whatsapp", "!fam", Some("Family"), None).unwrap();
+        assert_eq!(a.chat_label("whatsapp", "!fam").unwrap().as_deref(), Some("Family"));
+        assert_eq!(b.chat_label("whatsapp", "!fam").unwrap(), None);
     }
 
     #[test]

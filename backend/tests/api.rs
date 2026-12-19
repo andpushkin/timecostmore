@@ -348,3 +348,29 @@ async fn chats_listed_after_ingest() {
     assert_eq!(v[0]["name"], "Book club");
     assert_eq!(v[0]["message_count"], 1);
 }
+
+#[tokio::test]
+async fn devices_register_for_push_and_the_app_gets_firebases_settings() {
+    let app = sieve::push::AndroidApp { api_key: "AIza".into(), app_id: "1:2:android:3".into(), sender_id: "2".into(), project_id: "p".into() };
+    let t = common::app(common::Opts { push: Some(app), ..Default::default() });
+    let u = common::user(&t, "a@x.io", Policy::Allow).await;
+    let (s, v) = call(&t.app, req("GET", "/v1/push/config", Some(&u.token), None)).await;
+    assert_eq!((s, v["app_id"].as_str(), v["sender_id"].as_str()), (StatusCode::OK, Some("1:2:android:3"), Some("2")));
+    assert_eq!(call(&t.app, req("GET", "/v1/push/config", None, None)).await.0, StatusCode::UNAUTHORIZED);
+
+    let add = |token: &str, platform: &str| req("POST", "/v1/push-tokens", Some(&u.token), Some(json!({"token": token, "platform": platform})));
+    assert_eq!(call(&t.app, add("phone-1", "android")).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&t.app, add("", "android")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&t.app, add("phone-2", "windows")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(t.db.account(u.id).push_tokens().unwrap(), ["phone-1"]);
+    let del = req("DELETE", "/v1/push-tokens", Some(&u.token), Some(json!({"token": "phone-1"})));
+    assert_eq!(call(&t.app, del).await.0, StatusCode::NO_CONTENT);
+    assert!(t.db.account(u.id).push_tokens().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn without_firebase_the_app_is_told_push_is_off() {
+    let t = common::app(common::Opts::default());
+    let u = common::user(&t, "a@x.io", Policy::Allow).await;
+    assert_eq!(call(&t.app, req("GET", "/v1/push/config", Some(&u.token), None)).await.0, StatusCode::NOT_FOUND);
+}

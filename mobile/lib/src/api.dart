@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
+import 'push.dart';
 import 'platform.dart';
 import 'sse.dart';
 
@@ -227,6 +228,17 @@ class SieveApi {
 
   Future<void> logoutNetwork(String network, String loginId) =>
       _send('DELETE', '/v1/networks/${_seg(network)}/logins/${_seg(loginId)}');
+
+  /// Firebase settings for push, or null when the server doesn't push.
+  Future<PushConfig?> pushConfig() async {
+    final r = await _send('GET', '/v1/push/config', allowNotFound: true);
+    return r.statusCode == 404 ? null : PushConfig.fromJson(_obj(r));
+  }
+
+  /// This phone gets pushes for the signed-in account.
+  Future<void> addPushToken(String token) => _send('POST', '/v1/push-tokens', body: {'token': token, 'platform': 'android'});
+
+  Future<void> removePushToken(String token) => _send('DELETE', '/v1/push-tokens', body: {'token': token});
 
   /// Sets how the AI treats one chat and when it notifies.
   Future<void> putChatSettings(ChatSettings c) => _send('PUT', '/v1/chat-settings', body: c.toJson());

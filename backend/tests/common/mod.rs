@@ -22,11 +22,13 @@ pub struct Opts {
     /// (client_id, token_url) of a fake Google.
     pub google: Option<(String, String)>,
     pub networks: Option<MakeNetworks>,
+    /// Firebase settings for the Android app (push on).
+    pub push: Option<sieve::push::AndroidApp>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { registration: true, google: None, networks: None }
+        Opts { registration: true, google: None, networks: None, push: None }
     }
 }
 
@@ -50,7 +52,7 @@ pub fn app(opts: Opts) -> TestApp {
         Some(make) => make(&db, &pipeline),
         None => Networks::disabled(),
     };
-    let state = AppState { db: db.clone(), pipeline: pipeline.clone(), auth, networks: Arc::new(networks) };
+    let state = AppState { db: db.clone(), pipeline: pipeline.clone(), auth, networks: Arc::new(networks), push: opts.push.map(Arc::new) };
     TestApp { app: router(state), db, pipeline }
 }
 
