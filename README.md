@@ -183,10 +183,14 @@ its Docker network.
 
 - **Deploy**: push to `main`. The GitHub workflow `Deploy` (`.github/workflows/deploy.yml`, a few seconds of
   Actions time) makes one SSH call that starts `timecostmore-deploy.service` on the server; the server pulls `main`
-  with the GitHub token in its `~/.netrc`, builds both images itself (the first build takes a while on 1 GB; later
-  ones reuse the build cache), runs `setup.sh` and checks `/healthz`. A failed build isn't retried until `main`
-  moves; the previous version keeps serving. A timer also checks every 10 minutes, in case a push event is lost.
+  with the GitHub token in its `~/.netrc`, builds both images itself (one at a time, Rust with one job), runs
+  `setup.sh` and checks `/healthz`. A failed build isn't retried until `main` moves; the previous version keeps
+  serving. A timer also checks every 10 minutes, in case a push event is lost.
   Log: `journalctl -u timecostmore-deploy -f` on the server; live commit: `~/timecostmore/.deployed`.
+- **Paused**: `~/timecostmore/.paused` stops deploys (delete it to resume). It is there now because the server is
+  too small to build: the Rust release build needs about 1.3 GB of memory and the Flutter web build about 1.5 GB
+  (2 minutes and 30 seconds with that much), and the server has 951 MB, so both builds swapped for 3 hours and hit
+  the service's timeout. The build needs a machine with at least 2 GB.
 - **Trigger key**: secret `DEPLOY_TRIGGER_KEY`; its public half is in the server's `~/.ssh/authorized_keys` with
   `command="sudo systemctl start --no-block timecostmore-deploy.service",restrict`, so it can do nothing else.
 - **One-time install** (done on ssh.andpushkin.com): put a GitHub token in the server's `~/.netrc`, copy

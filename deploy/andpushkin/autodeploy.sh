@@ -5,10 +5,13 @@
 #   ~/timecostmore/src        git checkout (GitHub token in ~/.netrc)
 #   ~/timecostmore            compose project, copied from src/deploy/andpushkin; data/ and .env stay
 #   ~/timecostmore/.deployed  commit that is live; .failed: commit whose build failed (not retried until main moves)
+#   ~/timecostmore/.paused    if present, deploys are skipped (see below)
 set -eu
 APP=$HOME/timecostmore
 SRC=$APP/src
 BACKEND_URL=https://timecostmorebackend.andpushkin.com
+# `echo reason > ~/timecostmore/.paused` stops deploys (the live site keeps running); delete the file to resume.
+[ -e "$APP/.paused" ] && { echo "deploys paused: $(cat "$APP/.paused")"; exit 0; }
 
 # Loops until main stops moving, so a push made during a build is deployed right after it.
 while :; do
@@ -33,7 +36,7 @@ fi
 docker tag "timecostmore-sieve:$NEW" timecostmore-sieve:latest
 docker tag "timecostmore-web:$NEW" timecostmore-web:latest
 
-rsync -a --delete --exclude /data --exclude /.env --exclude /src --exclude /.deployed --exclude /.failed \
+rsync -a --delete --exclude /data --exclude /.env --exclude /src --exclude /.deployed --exclude /.failed --exclude /.paused \
   deploy/andpushkin/ "$APP/"
 # Keep the installed systemd units in step with the repo.
 for unit in timecostmore-deploy.service timecostmore-deploy.timer; do
