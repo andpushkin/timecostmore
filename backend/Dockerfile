@@ -22,8 +22,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo test --locked
 
 FROM base AS build
-# Unset unless given: a small server passes 1 so the build fits in its memory.
+# Unset unless given. A small server lowers peak memory with CARGO_BUILD_JOBS=1, no LTO and more codegen units.
 ARG CARGO_BUILD_JOBS
+ARG CARGO_PROFILE_RELEASE_LTO
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked && cp target/release/sieve /sieve

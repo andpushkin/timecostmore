@@ -3,7 +3,8 @@ name = "sieve"
 version = "0.1.0"
 edition = "2024"
 description = "Unified, filtered inbox backend for WhatsApp, Telegram & co."
-license = "MIT"
+license-file = "../LICENSE"
+publish = false
 
 [dependencies]
 anyhow = "1"

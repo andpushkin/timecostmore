@@ -23,12 +23,14 @@ NEW=$(git rev-parse origin/main)
 
 echo "deploying $NEW"
 git checkout -q --force --detach "$NEW"
-# One build at a time, and cargo with one job: the server has 1 GB of RAM, and the Rust and Flutter builds running
-# side by side thrashed swap for hours. The web site goes first; the sieve image then reuses its Flutter stage (same
-# SIEVE_SERVER), so only Rust is left to compile.
+# The server has 951 MB of RAM and swaps to zram only, so the builds run one at a time: first the web site (Flutter
+# web peaks at ~1.8 GB, which only zram makes room for), then the backend, which reuses that Flutter stage (same
+# SIEVE_SERVER) and compiles Rust with one job, no LTO and 16 codegen units (fits in 700 MB; ~1.3 GB with the
+# default release profile). Only then are both replaced.
 build() { docker build --progress=plain -f backend/Dockerfile --build-arg SIEVE_SERVER=$BACKEND_URL "$@" . ; }
 if ! { build --target web-site -t "timecostmore-web:$NEW" &&
-       build --build-arg CARGO_BUILD_JOBS=1 -t "timecostmore-sieve:$NEW" ; }; then
+       build --build-arg CARGO_BUILD_JOBS=1 --build-arg CARGO_PROFILE_RELEASE_LTO=false \
+             --build-arg CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 -t "timecostmore-sieve:$NEW" ; }; then
   echo "$NEW" > "$APP/.failed"
   echo "build of $NEW failed; still serving $(cat "$APP/.deployed" 2>/dev/null || echo nothing)"
   exit 1
