@@ -253,6 +253,19 @@ pub async fn handle_sync(
     if let Some(e) = failures.into_iter().next() {
         return Err(e.context("processing sync batch; will retry from the previous position"));
     }
+    for own in own_messages(&sync, &cfg.user_id) {
+        let Some(network) = store.chat_network(&own.chat_id)? else { continue };
+        if own.sent_at < store.connected_since(&network)?.unwrap_or(0).max(cfg.min_ts) {
+            continue;
+        }
+        let name = names.rooms.get(&own.chat_id).cloned();
+        if let Some(m) = store.record_own(&network, &own.chat_id, name.as_deref(), &own.external_id, &own.text, own.sent_at)? {
+            pipeline.publish(store.account_id(), &m);
+        }
+    }
+    for (room, event, ts) in own_read_receipts(&sync, &cfg.user_id) {
+        store.mark_read_at(&room, &event, ts)?;
+    }
     if let Some(next) = sync["next_batch"].as_str() {
         store.kv_set(NEXT_BATCH_KEY, next)?;
     }
@@ -534,6 +547,52 @@ pub fn extract(sync: &Value, own_user: &str, prefixes: &[(String, String)], name
                 text,
                 sent_at: ev["origin_server_ts"].as_i64().unwrap_or(0),
             });
+        }
+    }
+    out
+}
+
+/// Messages the owner's own Matrix user sent in joined rooms: with double puppeting, what they typed on the phone
+/// (and the replies sent from Sieve, which are stored already). Only `chat_id`, `external_id`, `text` and `sent_at`
+/// are meaningful.
+pub fn own_messages(sync: &Value, own_user: &str) -> Vec<IncomingMessage> {
+    let mut out = Vec::new();
+    let Some(rooms) = sync["rooms"]["join"].as_object() else { return out };
+    for (room_id, room) in rooms {
+        for ev in room["timeline"]["events"].as_array().into_iter().flatten() {
+            if ev["type"] != "m.room.message" || ev["sender"] != own_user {
+                continue;
+            }
+            let (Some(event_id), Some(text)) = (ev["event_id"].as_str(), message_text(&ev["content"], false)) else { continue };
+            out.push(IncomingMessage {
+                network: String::new(),
+                external_id: event_id.to_owned(),
+                chat_id: room_id.clone(),
+                chat_name: None,
+                sender_id: own_user.to_owned(),
+                sender_name: None,
+                text,
+                sent_at: ev["origin_server_ts"].as_i64().unwrap_or(0),
+            });
+        }
+    }
+    out
+}
+
+/// The owner's own read receipts (public or private) in joined rooms: (room, event read up to, when, in ms). With
+/// double puppeting the bridges send these when the owner reads a chat on the phone.
+pub fn own_read_receipts(sync: &Value, own_user: &str) -> Vec<(String, String, i64)> {
+    let mut out = Vec::new();
+    let Some(rooms) = sync["rooms"]["join"].as_object() else { return out };
+    for (room_id, room) in rooms {
+        for ev in room["ephemeral"]["events"].as_array().into_iter().flatten().filter(|e| e["type"] == "m.receipt") {
+            for (event_id, kinds) in ev["content"].as_object().into_iter().flatten() {
+                for kind in ["m.read", "m.read.private"] {
+                    if let Some(r) = kinds[kind].get(own_user) {
+                        out.push((room_id.clone(), event_id.clone(), r["ts"].as_i64().unwrap_or(0)));
+                    }
+                }
+            }
         }
     }
     out
@@ -903,6 +962,52 @@ mod tests {
         let texts: Vec<String> =
             store.list_messages(crate::model::Verdict::Shown, None, 50).unwrap().into_iter().map(|m| m.msg.text).collect();
         assert_eq!(texts, ["msg $new"]);
+    }
+
+    /// With double puppeting the bridges act as the owner's own Matrix user: reading a chat on the phone sends
+    /// its read receipt, and messages typed on the phone come from the owner.
+    #[tokio::test]
+    async fn reading_on_the_phone_marks_the_chat_read_and_messages_typed_there_show_as_yours() {
+        let store = Store::open_memory().unwrap();
+        let pipeline = pipeline_for(&store);
+        let unread = || store.conversations(crate::model::View::Inbox, 10).unwrap()[0].unread;
+        let mut names = NameCache::default();
+        macro_rules! sync {
+            ($v:expr) => {
+                handle_sync(&reqwest::Client::new(), &cfg("http://127.0.0.1:1"), &store, &pipeline, &mut names, $v)
+            };
+        }
+        let receipt = |event: &str, user: &str, kind: &str| {
+            serde_json::json!({"type": "m.receipt", "content": {event: {kind: {user: {"ts": 50}}}}})
+        };
+        let mine = |id: &str, ts: i64| serde_json::json!({"type": "m.room.message", "event_id": id, "sender": "@me:hs",
+            "origin_server_ts": ts, "content": {"msgtype": "m.text", "body": format!("mine {id}")}});
+
+        sync!(serde_json::json!({"next_batch": "1", "rooms": {"join": {"!wa:hs": {"timeline": {"events": [
+            wa_event("$a", 1), wa_event("$b", 2)]}}}}})).await.unwrap();
+        assert_eq!(unread(), 2);
+
+        sync!(serde_json::json!({"next_batch": "2", "rooms": {"join": {"!wa:hs": {
+            "timeline": {"events": [mine("$phone", 3)]},
+            "ephemeral": {"events": [receipt("$a", "@me:hs", "m.read"), receipt("$b", "@whatsapp_1:hs", "m.read")]}}}}}))
+        .await
+        .unwrap();
+        assert_eq!(unread(), 1, "read up to $a on the phone; the contact's receipt is not the owner's");
+        let last = store.conversations(crate::model::View::Inbox, 10).unwrap()[0].last.clone();
+        assert_eq!((last.msg.text.as_str(), last.verdict), ("mine $phone", crate::model::Verdict::Sent), "typed on the phone");
+
+        sync!(serde_json::json!({"next_batch": "3", "rooms": {"join": {"!wa:hs": {
+            "ephemeral": {"events": [receipt("$phone", "@me:hs", "m.read.private")]}}}}}))
+        .await
+        .unwrap();
+        assert_eq!(unread(), 0, "a receipt on the owner's own message reads everything before it");
+
+        store.record_sent("whatsapp", "!wa:hs", None, "$reply", "mine $reply").unwrap();
+        sync!(serde_json::json!({"next_batch": "4", "rooms": {"join": {"!wa:hs": {"timeline": {"events": [mine("$reply", 4)]}}}}}))
+            .await
+            .unwrap();
+        let sent = store.list_messages(crate::model::Verdict::Sent, None, 10).unwrap();
+        assert_eq!(sent.iter().map(|m| m.msg.text.as_str()).collect::<Vec<_>>(), ["mine $reply", "mine $phone"], "a reply sent from Sieve is stored once");
     }
 
     #[tokio::test]

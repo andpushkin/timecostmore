@@ -15,6 +15,7 @@ keep SERVER_NAME timecostmore.internal
 keep SIEVE_MATRIX_REGISTRATION_TOKEN "$(openssl rand -hex 32)"
 keep SIEVE_SECRET_KEY "$(openssl rand -hex 32)"     # Matrix passwords derive from it: never change it
 keep SIEVE_BRIDGE_SECRET "$(openssl rand -hex 32)"
+keep SIEVE_DOUBLE_PUPPET_TOKEN "$(openssl rand -hex 32)"
 if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
   sed -i '/^ANTHROPIC_API_KEY=/d' .env
   printf 'ANTHROPIC_API_KEY=%s\n' "$ANTHROPIC_API_KEY" >> .env
@@ -22,7 +23,8 @@ fi
 env_value() { sed -n "s/^$1=//p" .env | tail -n 1; }
 SERVER_NAME=$(env_value SERVER_NAME)
 SIEVE_BRIDGE_SECRET=$(env_value SIEVE_BRIDGE_SECRET)
-export SERVER_NAME SIEVE_BRIDGE_SECRET
+SIEVE_DOUBLE_PUPPET_TOKEN=$(env_value SIEVE_DOUBLE_PUPPET_TOKEN)
+export SERVER_NAME SIEVE_BRIDGE_SECRET SIEVE_DOUBLE_PUPPET_TOKEN
 umask 022
 
 mkdir -p data/appservices
@@ -34,7 +36,7 @@ setup_bridge() {
   net=$1 port=$2 extra=$3 svc=mautrix-$1
   mkdir -p "data/$net"
   [ -f "data/$net/config.yaml" ] || bridge "$svc"
-  bridge -e SERVER_NAME -e SIEVE_BRIDGE_SECRET -e TELEGRAM_API_ID -e TELEGRAM_API_HASH --entrypoint yq "$svc" -I4 e -i "
+  bridge -e SERVER_NAME -e SIEVE_BRIDGE_SECRET -e SIEVE_DOUBLE_PUPPET_TOKEN -e TELEGRAM_API_ID -e TELEGRAM_API_HASH --entrypoint yq "$svc" -I4 e -i "
     .homeserver.address = \"http://tuwunel:8008\" |
     .homeserver.domain = strenv(SERVER_NAME) |
     .appservice.address = \"http://$svc:$port\" |
@@ -44,6 +46,7 @@ setup_bridge() {
     .database.uri = \"file:/data/$svc.db?_txlock=immediate\" |
     .bridge.permissions = {strenv(SERVER_NAME): \"user\"} |
     .provisioning.shared_secret = strenv(SIEVE_BRIDGE_SECRET) |
+    .double_puppet.secrets = {strenv(SERVER_NAME): \"as_token:\" + strenv(SIEVE_DOUBLE_PUPPET_TOKEN)} |
     .encryption.allow = false $extra
   " /data/config.yaml
   # Second run generates registration.yaml (and the tokens in config.yaml); Tuwunel loads it from data/appservices.
@@ -60,6 +63,22 @@ bridges='{"network":"whatsapp","name":"WhatsApp","url":"http://mautrix-whatsapp:
 restart=mautrix-whatsapp
 
 before=$(cat data/appservices/*.yaml 2>/dev/null | sha256sum)
+# Double puppeting: the bridges act as the account's own Matrix user, so reading a chat on the phone sends its read
+# receipt (sieve marks the chat read) and messages typed on the phone come from the account itself, not a contact.
+# Tuwunel lets this token act as any local user (mautrix's "as_token" method; no URL, it receives nothing).
+cat > data/appservices/doublepuppet.yaml <<EOF
+id: doublepuppet
+url: null
+as_token: $SIEVE_DOUBLE_PUPPET_TOKEN
+hs_token: $(printf '%s' "$SIEVE_DOUBLE_PUPPET_TOKEN" | sha256sum | cut -c1-64)
+sender_localpart: doublepuppet
+rate_limited: false
+namespaces:
+  users:
+    - regex: '@.*:$(printf '%s' "$SERVER_NAME" | sed 's/\./\\./g')'
+      exclusive: false
+EOF
+chmod 644 data/appservices/doublepuppet.yaml
 setup_bridge whatsapp 29318 ""
 if [ -n "$TELEGRAM_API_ID" ] && [ -n "$TELEGRAM_API_HASH" ]; then
   umask 077

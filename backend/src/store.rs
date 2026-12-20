@@ -740,8 +740,22 @@ impl Store {
     }
 
     /// Stores a reply the owner sent from Sieve (`event_id`: the network's id for it), so it shows in the
-    /// conversation and the AI sees the owner's side. Not a contact, not counted as received.
+    /// conversation and the AI sees the owner's side. Not a contact, not counted as received. If the sync already
+    /// brought it back (see [`Store::record_own`]), that copy is returned.
     pub fn record_sent(&self, network: &str, chat_id: &str, chat_name: Option<&str>, event_id: &str, text: &str) -> anyhow::Result<StoredMessage> {
+        match self.record_own(network, chat_id, chat_name, event_id, text, now_ms())? {
+            Some(m) => Ok(m),
+            None => Ok(self.lock().query_row(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE account_id = ?1 AND network = ?2 AND external_id = ?3"),
+                (self.account, network, event_id),
+                row_to_message,
+            )?),
+        }
+    }
+
+    /// Stores a message the owner wrote (from Sieve, or on the phone: the bridges' double puppeting sends those as
+    /// the owner's own Matrix user), sent at `sent_at` (ms). None if it was stored already.
+    pub fn record_own(&self, network: &str, chat_id: &str, chat_name: Option<&str>, event_id: &str, text: &str, sent_at: i64) -> anyhow::Result<Option<StoredMessage>> {
         let m = IncomingMessage {
             network: network.into(),
             external_id: event_id.into(),
@@ -750,14 +764,54 @@ impl Store {
             sender_id: OWNER.into(),
             sender_name: Some("Owner".into()),
             text: text.into(),
-            sent_at: now_ms(),
+            sent_at,
         };
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        tx.execute("INSERT OR IGNORE INTO seen (account_id, network, external_id) VALUES (?1, ?2, ?3)", (self.account, network, event_id))?;
+        if tx.execute("INSERT OR IGNORE INTO seen (account_id, network, external_id) VALUES (?1, ?2, ?3)", (self.account, network, event_id))? == 0 {
+            return Ok(None);
+        }
         let stored = insert_message(&tx, self.account, &m, Verdict::Sent, Policy::Allow, AiStatus::None, None, None)?;
         tx.commit()?;
-        Ok(stored)
+        Ok(Some(stored))
+    }
+
+    /// The owner read the chat on the network itself (a read receipt from their phone) up to `event_id`, at `ts`
+    /// (ms): the chat is read up to that message, or, for an event Sieve didn't store, up to the last message
+    /// sent by then.
+    pub fn mark_read_at(&self, chat_id: &str, event_id: &str, ts: i64) -> anyhow::Result<()> {
+        let upto: Option<(String, i64)> = {
+            let conn = self.lock();
+            let at_event = conn
+                .query_row(
+                    "SELECT network, id FROM messages WHERE account_id = ?1 AND chat_id = ?2 AND external_id = ?3",
+                    (self.account, chat_id, event_id),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match at_event {
+                Some(m) => Some(m),
+                None => conn
+                    .query_row(
+                        "SELECT network, id FROM messages WHERE account_id = ?1 AND chat_id = ?2 AND sent_at <= ?3 ORDER BY id DESC LIMIT 1",
+                        (self.account, chat_id, ts),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?,
+            }
+        };
+        if let Some((network, id)) = upto {
+            self.mark_read(&network, chat_id, id)?;
+        }
+        Ok(())
+    }
+
+    /// The network of a chat Sieve knows.
+    pub fn chat_network(&self, chat_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row("SELECT network FROM chats WHERE account_id = ?1 AND chat_id = ?2", (self.account, chat_id), |r| r.get(0))
+            .optional()?)
     }
 
     pub fn list_senders(&self) -> anyhow::Result<Vec<Sender>> {
