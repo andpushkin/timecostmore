@@ -853,6 +853,25 @@ impl Store {
         Ok(())
     }
 
+    /// Removes what plain users of the account's own hub (`own_user`'s server: its server bot, other Sieve accounts)
+    /// left before they were skipped: their messages, the chats only they wrote in, and their sender entries. They are
+    /// infrastructure, not contacts (bridged contacts are ghosts, on other networks). Returns the messages removed.
+    pub fn forget_hub_notices(&self, own_user: &str) -> anyhow::Result<usize> {
+        let Some((_, server)) = own_user.split_once(':') else { return Ok(0) };
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let on_hub = "network = 'matrix' AND substr(sender_id, length(sender_id) - length(?2)) = ':' || ?2";
+        let n = tx.execute(&format!("DELETE FROM messages WHERE account_id = ?1 AND {on_hub}"), (self.account, server))?;
+        tx.execute(&format!("DELETE FROM senders WHERE account_id = ?1 AND {on_hub}"), (self.account, server))?;
+        tx.execute(
+            "DELETE FROM chats WHERE account_id = ?1 AND network = 'matrix' AND NOT EXISTS
+               (SELECT 1 FROM messages m WHERE m.account_id = chats.account_id AND m.network = chats.network AND m.chat_id = chats.chat_id)",
+            [self.account],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// The network of a chat Sieve knows.
     pub fn chat_network(&self, chat_id: &str) -> anyhow::Result<Option<String>> {
         Ok(self
@@ -1384,6 +1403,24 @@ mod tests {
 
     fn n_last(s: &Store) -> i64 {
         s.chat_messages(View::Inbox, "whatsapp", "news", None, 1).unwrap()[0].id
+    }
+
+    #[test]
+    fn notices_from_the_hubs_own_users_stored_earlier_are_removed() {
+        let s = Store::open_memory().unwrap();
+        let notice = IncomingMessage { sender_id: "@conduit:hub.local".into(), ..msg("matrix", "$n", "!admin", "@conduit:hub.local", "welcome") };
+        s.commit(&notice, Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None, urgency: None })
+            .unwrap();
+        let elsewhere = IncomingMessage { sender_id: "@friend:matrix.org".into(), ..msg("matrix", "$f", "!f", "@friend:matrix.org", "hi") };
+        s.commit(&elsewhere, Commit::Message { verdict: Verdict::Shown, policy: Policy::Allow, ai_status: AiStatus::None, ai_reason: None, urgency: None })
+            .unwrap();
+        put(&s, "w", "!wa", "from whatsapp", Verdict::Shown);
+
+        assert_eq!(s.forget_hub_notices("@sieve_1_x:hub.local").unwrap(), 1);
+        let chats: Vec<String> = s.conversations(View::All, 50).unwrap().into_iter().map(|c| c.chat_id).collect();
+        assert_eq!(chats.len(), 2);
+        assert!(!chats.contains(&"!admin".to_owned()), "the hub's notice chat is gone");
+        assert!(s.list_senders().unwrap().iter().all(|x| x.sender_id != "@conduit:hub.local"), "not a contact either");
     }
 
     #[test]

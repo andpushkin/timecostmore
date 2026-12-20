@@ -106,6 +106,31 @@ void main() {
     expect(c.groupFilter, isEmpty);
   });
 
+  for (final (name, size) in [('a phone', const Size(400, 800)), ('a computer', const Size(1400, 900))]) {
+    testWidgets('on $name every chip is in view, none cut off at the edge', (tester) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final c = InboxController(SieveApi('https://h.example', 't', client: fourChats().client));
+      await c.refresh();
+      await tester.pumpWidget(MaterialApp(home: HomeScreen(controller: c, onSignOut: () {})));
+      await tester.pumpAndSettle();
+      final list = tester.getRect(find.byKey(HomeScreen.searchKey));
+      for (final key in [
+        HomeScreen.allFilterKey,
+        HomeScreen.unreadFilterKey,
+        HomeScreen.networkFilterKey('telegram'),
+        HomeScreen.networkFilterKey('whatsapp'),
+        HomeScreen.directFilterKey,
+        HomeScreen.groupsFilterKey,
+      ]) {
+        final chip = tester.getRect(find.byKey(key));
+        expect(chip.right, lessThanOrEqualTo(list.right + 1), reason: '$key ends inside the list');
+        expect(chip.left, greaterThanOrEqualTo(list.left - 1), reason: '$key starts inside the list');
+      }
+    });
+  }
+
   testWidgets('with chats from one messenger only, there is no messenger chip to pick', (tester) async {
     await home(tester, FakeBackend());
     expect(find.byKey(HomeScreen.networkFilterKey('whatsapp')), findsNothing);

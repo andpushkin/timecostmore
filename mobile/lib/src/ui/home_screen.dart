@@ -479,33 +479,34 @@ class _ChatListState extends State<_ChatList> {
               ),
             ),
           ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
+          // Wraps onto a second line when it doesn't fit, so every chip stays in view (with a mouse a row that
+          // scrolls sideways can't be scrolled).
+          Padding(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-            child: Row(
-              children: [
-                filter(HomeScreen.allFilterKey, 'All', !_unreadOnly, () => setState(() => _unreadOnly = false)),
-                const SizedBox(width: 8),
-                filter(HomeScreen.unreadFilterKey, 'Unread', _unreadOnly, () => setState(() => _unreadOnly = true)),
-                const SizedBox(width: 12),
-                if (networks.length > 1)
-                  for (final n in networks) ...[
-                    check(
-                      HomeScreen.networkFilterKey(n),
-                      networkName(n),
-                      ctl.networkFilter.contains(n),
-                      () => ctl.toggleNetworkFilter(n),
-                      icon: networkIcon(n),
-                      iconColor: networkColor(n),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                check(HomeScreen.directFilterKey, 'Direct', ctl.groupFilter.contains(false), () => ctl.toggleGroupFilter(false),
-                    icon: Icons.person_outline),
-                const SizedBox(width: 8),
-                check(HomeScreen.groupsFilterKey, 'Groups', ctl.groupFilter.contains(true), () => ctl.toggleGroupFilter(true),
-                    icon: Icons.group_outlined),
-              ],
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  filter(HomeScreen.allFilterKey, 'All', !_unreadOnly, () => setState(() => _unreadOnly = false)),
+                  filter(HomeScreen.unreadFilterKey, 'Unread', _unreadOnly, () => setState(() => _unreadOnly = true)),
+                  if (networks.length > 1)
+                    for (final n in networks)
+                      check(
+                        HomeScreen.networkFilterKey(n),
+                        networkName(n),
+                        ctl.networkFilter.contains(n),
+                        () => ctl.toggleNetworkFilter(n),
+                        icon: networkIcon(n),
+                        iconColor: networkColor(n),
+                      ),
+                  check(HomeScreen.directFilterKey, 'Direct', ctl.groupFilter.contains(false), () => ctl.toggleGroupFilter(false),
+                      icon: Icons.person_outline),
+                  check(HomeScreen.groupsFilterKey, 'Groups', ctl.groupFilter.contains(true), () => ctl.toggleGroupFilter(true),
+                      icon: Icons.group_outlined),
+                ],
+              ),
             ),
           ),
           Expanded(

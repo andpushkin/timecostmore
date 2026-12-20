@@ -662,6 +662,11 @@ pub async fn run(cfg: MatrixConfig, store: Store, pipeline: Arc<Pipeline>) {
         }
     }
     tracing::info!(user = %cfg.user_id, "matrix connector running");
+    match store.forget_hub_notices(&cfg.user_id) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(removed = n, "removed notices from the hub's own users stored earlier"),
+        Err(e) => tracing::warn!(error = %e, "could not remove the hub's old notices"),
+    }
 
     loop {
         let since = store.kv_get(NEXT_BATCH_KEY).ok().flatten();
