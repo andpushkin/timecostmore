@@ -49,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/messages", get(list_messages))
         .route("/v1/conversations", get(list_conversations))
         .route("/v1/conversations/read", post(mark_read))
+        .route("/v1/conversations/view", post(note_view))
         .route("/v1/digests", get(list_digests))
         .route("/v1/messages/{id}/show", post(show_message))
         .route("/v1/stream", get(stream))
@@ -245,6 +246,18 @@ struct ReadBody {
 async fn mark_read(Extension(me): Extension<Session>, Json(b): Json<ReadBody>) -> ApiResult<StatusCode> {
     me.store.mark_read(&b.network, &b.chat_id, b.last_id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ViewBody {
+    network: String,
+    chat_id: String,
+}
+
+/// The owner opened the chat: counts toward its rank in the list (once per visit). Returns its views this week.
+async fn note_view(Extension(me): Extension<Session>, Json(b): Json<ViewBody>) -> ApiResult<Json<serde_json::Value>> {
+    me.store.note_view(&b.network, &b.chat_id, crate::model::now_ms())?;
+    Ok(Json(serde_json::json!({"views": me.store.views(&b.network, &b.chat_id)?})))
 }
 
 async fn show_message(State(s): State<AppState>, Extension(me): Extension<Session>, Path(id): Path<i64>) -> ApiResult<Json<StoredMessage>> {

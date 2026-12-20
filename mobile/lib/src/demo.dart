@@ -5,11 +5,15 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
-/// Groups message JSON (any order) into conversation JSON like GET /v1/conversations: one per chat, the most
-/// recently active first. With [reads] ("network|chat_id" → last read id) the inbox counts unread messages.
+import 'models.dart';
+
+/// Groups message JSON (any order) into conversation JSON like GET /v1/conversations: one per chat, ranked like
+/// the server ([Conversation.compare]; `views` by "network|chat_id"). With [reads] ("network|chat_id" → last read id) the inbox counts unread messages.
 /// `settings` and `digests` (by "network|chat_id"): each chat's settings and latest summary.
 List<Map<String, dynamic>> conversationsOf(Iterable<Map<String, dynamic>> messages, Map<String, int>? reads,
-    {Map<String, Map<String, dynamic>> settings = const {}, Map<String, Map<String, dynamic>> digests = const {}}) {
+    {Map<String, Map<String, dynamic>> settings = const {},
+    Map<String, Map<String, dynamic>> digests = const {},
+    Map<String, int> views = const {}}) {
   final byChat = <String, List<Map<String, dynamic>>>{};
   for (final m in messages) {
     byChat.putIfAbsent('${m['network']}|${m['chat_id']}', () => []).add(m);
@@ -33,16 +37,16 @@ List<Map<String, dynamic>> conversationsOf(Iterable<Map<String, dynamic>> messag
           'digest_hours': settings[e.key]?['digest_hours'] ?? 0,
           'notify': settings[e.key]?['notify'] ?? 'all',
           'digest': digests[e.key],
+          'views': views[e.key] ?? 0,
           'seen': seen.isNotEmpty,
         };
       }()
   ];
-  // Chats with something visible first, then the most recently active.
-  int rank(Map<String, dynamic> c) => c['seen'] == true ? 1 : 0;
-  out.sort((a, b) {
-    final bySeen = rank(b).compareTo(rank(a));
-    return bySeen != 0 ? bySeen : ((b['last'] as Map)['id'] as int).compareTo((a['last'] as Map)['id'] as int);
-  });
+  // Like the server: chats with something visible first, then by views this week and recency.
+  final ranked = out.map(Conversation.fromJson).toList()..sort(Conversation.compare);
+  String key(Map<String, dynamic> c) => '${c['network']}|${c['chat_id']}';
+  final order = {for (final (i, c) in ranked.indexed) '${c.network}|${c.chatId}': i};
+  out.sort((a, b) => order[key(a)]!.compareTo(order[key(b)]!));
   for (final c in out) {
     c.remove('seen');
   }
@@ -129,6 +133,7 @@ class DemoBackend {
   int _nextId = 1;
   final _messages = <Map<String, dynamic>>[];
   final _reads = <String, int>{};
+  final _views = <String, int>{};
   final _chatSettings = <String, Map<String, dynamic>>{};
   final _rules = <Map<String, dynamic>>[];
   final _prompts = <Map<String, dynamic>>[];
@@ -303,13 +308,19 @@ class DemoBackend {
             conversationsOf(
                 _messages.where((m) => switch (view) { 'hidden' => m['verdict'] == 'hidden', 'all' => true, _ => m['verdict'] != 'hidden' }),
                 view == 'hidden' ? null : _reads,
-                settings: _chatSettings));
+                settings: _chatSettings,
+                views: _views));
       case 'GET /v1/digests':
         return _json(200, const []);
       case 'PUT /v1/chat-settings':
         final b = jsonDecode(text) as Map<String, dynamic>;
         _chatSettings['${b['network']}|${b['chat_id']}'] = b;
         return _empty(204);
+      case 'POST /v1/conversations/view':
+        final b = jsonDecode(text) as Map<String, dynamic>;
+        final k = '${b['network']}|${b['chat_id']}';
+        _views[k] = (_views[k] ?? 0) + 1;
+        return _json(200, {'views': _views[k]});
       case 'POST /v1/conversations/read':
         final b = jsonDecode(text) as Map<String, dynamic>;
         final k = '${b['network']}|${b['chat_id']}';

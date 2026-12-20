@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS chat_reads (
     last_read_id INTEGER NOT NULL,
     PRIMARY KEY (account_id, network, chat_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chat_views (
+    account_id INTEGER NOT NULL, network TEXT NOT NULL, chat_id TEXT NOT NULL, at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_views_chat ON chat_views (account_id, network, chat_id, at);
 CREATE TABLE IF NOT EXISTS chats (
     account_id INTEGER NOT NULL, network TEXT NOT NULL, chat_id TEXT NOT NULL,
     name TEXT, last_seen INTEGER NOT NULL,
@@ -323,11 +327,24 @@ impl Db {
         Ok(())
     }
 
+    /// Forgets views (of every account) older than the window that counts ([`VIEW_WINDOW_MS`]).
+    pub fn purge_old_views(&self, now: i64) -> anyhow::Result<usize> {
+        Ok(self.lock().execute("DELETE FROM chat_views WHERE at <= ?1", [now - VIEW_WINDOW_MS])?)
+    }
+
     /// Deletes hidden messages (of every account) received before `cutoff_ms`. Shown messages are kept.
     pub fn purge_hidden_older_than(&self, cutoff_ms: i64) -> anyhow::Result<usize> {
         Ok(self.lock().execute("DELETE FROM messages WHERE verdict = 'hidden' AND received_at < ?1", [cutoff_ms])?)
     }
 }
+
+/// Chats are listed by how often the owner looked at them and how recent their last message is: each look in the
+/// last week ([`VIEW_WINDOW_MS`]) counts as [`VIEW_BOOST_MS`] (3 h) of recency, up to [`VIEW_BOOST_MAX`] looks.
+pub const VIEW_WINDOW_MS: i64 = 7 * 24 * 3_600_000;
+pub const VIEW_BOOST_MS: i64 = 3 * 3_600_000;
+pub const VIEW_BOOST_MAX: i64 = 24;
+/// Looks at a chat this close together are one visit.
+pub const VIEW_VISIT_MS: i64 = 30 * 60_000;
 
 /// Hours a chat's summary waits while the owner hasn't opened the chat since its last 1, 2, 3, 4, or 5 and more
 /// summaries.
@@ -492,20 +509,23 @@ impl Store {
                    AND u.id > COALESCE((SELECT last_read_id FROM chat_reads r
                      WHERE r.account_id = ?1 AND r.network = g.network AND r.chat_id = g.chat_id), 0)
                ) ELSE 0 END,
-               g.hid
+               g.hid,
+               (SELECT COUNT(*) FROM chat_views v
+                WHERE v.account_id = ?1 AND v.network = g.network AND v.chat_id = g.chat_id AND v.at > ?6) AS views
              FROM g JOIN messages m ON m.id = COALESCE(g.seen_id, g.max_id)
              LEFT JOIN chats c ON c.account_id = ?1 AND c.network = g.network AND c.chat_id = g.chat_id
-             ORDER BY g.seen_id IS NULL, m.id DESC LIMIT ?5"
+             ORDER BY g.seen_id IS NULL, m.received_at + MIN(views, {VIEW_BOOST_MAX}) * {VIEW_BOOST_MS} DESC, m.id DESC LIMIT ?5"
         ))?;
-        let rows = stmt.query_map((self.account, verdicts[0], verdicts[1], verdicts[2], limit), |r| {
+        let since = now_ms() - VIEW_WINDOW_MS;
+        let rows = stmt.query_map((self.account, verdicts[0], verdicts[1], verdicts[2], limit, since), |r| {
             let last = row_to_message(r)?;
-            Ok((last, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?))
+            Ok((last, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?))
         })?;
-        let rows: Vec<(StoredMessage, i64, Option<String>, i64, i64)> = rows.collect::<Result<_, _>>()?;
+        let rows: Vec<(StoredMessage, i64, Option<String>, i64, i64, i64)> = rows.collect::<Result<_, _>>()?;
         drop(stmt);
         drop(conn);
         rows.into_iter()
-            .map(|(last, count, chat_name, unread, hidden)| {
+            .map(|(last, count, chat_name, unread, hidden, views)| {
                 let settings = self.chat_settings(&last.msg.network, &last.msg.chat_id)?;
                 Ok(Conversation {
                     network: last.msg.network.clone(),
@@ -518,6 +538,7 @@ impl Store {
                     count,
                     hidden,
                     unread,
+                    views,
                     last,
                 })
             })
@@ -739,6 +760,31 @@ impl Store {
         Ok(())
     }
 
+    /// The owner looked at the chat at `at` (ms): opened it in Sieve, or read it on the phone. Another look within
+    /// [`VIEW_VISIT_MS`] of a counted one is the same visit and isn't counted; returns whether this one was.
+    pub fn note_view(&self, network: &str, chat_id: &str, at: i64) -> anyhow::Result<bool> {
+        let conn = self.lock();
+        let recent: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chat_views WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3 AND at > ?4 AND at < ?5)",
+            (self.account, network, chat_id, at - VIEW_VISIT_MS, at + VIEW_VISIT_MS),
+            |r| r.get(0),
+        )?;
+        if recent {
+            return Ok(false);
+        }
+        conn.execute("INSERT INTO chat_views (account_id, network, chat_id, at) VALUES (?1, ?2, ?3, ?4)", (self.account, network, chat_id, at))?;
+        Ok(true)
+    }
+
+    /// How many times the owner looked at the chat in the last [`VIEW_WINDOW_MS`].
+    pub fn views(&self, network: &str, chat_id: &str) -> anyhow::Result<i64> {
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*) FROM chat_views WHERE account_id = ?1 AND network = ?2 AND chat_id = ?3 AND at > ?4",
+            (self.account, network, chat_id, now_ms() - VIEW_WINDOW_MS),
+            |r| r.get(0),
+        )?)
+    }
+
     /// Stores a reply the owner sent from Sieve (`event_id`: the network's id for it), so it shows in the
     /// conversation and the AI sees the owner's side. Not a contact, not counted as received. If the sync already
     /// brought it back (see [`Store::record_own`]), that copy is returned.
@@ -802,6 +848,7 @@ impl Store {
         };
         if let Some((network, id)) = upto {
             self.mark_read(&network, chat_id, id)?;
+            self.note_view(&network, chat_id, ts)?;
         }
         Ok(())
     }
@@ -1119,6 +1166,31 @@ mod tests {
             Outcome::Stored(m) => m.id,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn chats_you_look_at_often_rank_above_newer_ones_you_never_open() {
+        let s = Store::open_memory().unwrap();
+        let (min, hour, now) = (60_000, 3_600_000, now_ms());
+        let at = |id: i64, t: i64| {
+            s.lock().execute("UPDATE messages SET received_at = ?1 WHERE id = ?2", (t, id)).unwrap();
+        };
+        at(put(&s, "1", "mom", "dinner?", Verdict::Shown), now - 20 * hour);
+        at(put(&s, "2", "news", "breaking", Verdict::Shown), now - hour);
+        at(put(&s, "3", "old", "hello", Verdict::Shown), now - 30 * hour);
+        let order = || s.conversations(View::Inbox, 50).unwrap().iter().map(|c| (c.chat_id.clone(), c.views)).collect::<Vec<_>>();
+        assert_eq!(order(), [("news".into(), 0), ("mom".into(), 0), ("old".into(), 0)], "no views: newest first");
+
+        for day in 0..7 {
+            assert!(s.note_view("whatsapp", "mom", now - day * 24 * hour).unwrap(), "one view a day");
+        }
+        assert!(!s.note_view("whatsapp", "mom", now - 10 * min).unwrap(), "within 30 min of the last view: the same visit");
+        assert!(s.note_view("whatsapp", "old", now - 8 * 24 * hour).unwrap(), "counted, but more than a week ago");
+        // 7 views count as 21 h: mom's 20 h old message ranks above news from an hour ago.
+        assert_eq!(order(), [("mom".into(), 7), ("news".into(), 0), ("old".into(), 0)], "seen often beats newer");
+
+        at(1, now - 72 * hour);
+        assert_eq!(order().iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["news", "old", "mom"], "quiet for 3 days, views don't make up for it");
     }
 
     #[test]

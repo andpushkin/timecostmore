@@ -45,6 +45,9 @@ class FakeBackend {
   /// Read up to, per "network|chat_id" (POST /v1/conversations/read).
   final reads = <String, int>{};
 
+  /// Views this week, per "network|chat_id" (POST /v1/conversations/view adds one).
+  final views = <String, int>{};
+
   /// Per "network|chat_id": settings saved (PUT /v1/chat-settings) and the latest summary.
   final chatSettings = <String, Map<String, dynamic>>{};
 
@@ -225,7 +228,7 @@ class FakeBackend {
             return _json(
                 200,
                 conversationsOf(switch (view) { 'hidden' => hidden, 'all' => [...inbox, ...hidden], _ => inbox }, view == 'hidden' ? null : reads,
-                    settings: chatSettings, digests: digests));
+                    settings: chatSettings, digests: digests, views: views));
           case 'GET /v1/digests':
             final q = req.url.queryParameters;
             final d = digests['${q['network']}|${q['chat_id']}'];
@@ -244,6 +247,12 @@ class FakeBackend {
             if (readOnly) return _json(403, {'error': 'Read-only'});
             chatSettings['${b['network']}|${b['chat_id']}'] = b;
             return http.StreamedResponse(const Stream.empty(), 204);
+          case 'POST /v1/conversations/view':
+            if (readOnly) return _json(403, {'error': 'Read-only'});
+            final b = jsonDecode(body) as Map<String, dynamic>;
+            final k = '${b['network']}|${b['chat_id']}';
+            views[k] = (views[k] ?? 0) + 1;
+            return _json(200, {'views': views[k]});
           case 'POST /v1/conversations/read':
             final b = jsonDecode(body) as Map<String, dynamic>;
             final k = '${b['network']}|${b['chat_id']}';

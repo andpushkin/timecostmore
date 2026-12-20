@@ -141,6 +141,10 @@ class SieveApi {
   }
 
   /// The chat has been read up to message [lastId].
+  /// The chat was opened: counts toward its rank in the list. Returns its views this week.
+  Future<int> noteView(String network, String chatId) async =>
+      _obj(await _send('POST', '/v1/conversations/view', body: {'network': network, 'chat_id': chatId}))['views'] as int;
+
   Future<void> markRead(String network, String chatId, int lastId) =>
       _send('POST', '/v1/conversations/read', body: {'network': network, 'chat_id': chatId, 'last_id': lastId});
 

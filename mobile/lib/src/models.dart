@@ -339,6 +339,7 @@ class Conversation {
     required this.count,
     this.hidden = 0,
     required this.unread,
+    this.views = 0,
     this.group,
     this.digestHours = 0,
     this.notify = NotifyLevel.all,
@@ -354,6 +355,25 @@ class Conversation {
   /// Of [count], how many the AI or a rule hid.
   final int hidden;
   final int unread;
+
+  /// How many times the owner looked at the chat this week (opened it here, or read it on the phone).
+  final int views;
+
+  /// Each view this week counts as this much recency when ranking chats, up to [viewBoostMax] views (as on the
+  /// server).
+  static const viewBoostMs = 3 * 3600000;
+  static const viewBoostMax = 24;
+
+  /// Chats with something visible first, then by [rank], then the newest.
+  static int compare(Conversation a, Conversation b) {
+    final byHidden = (a.last.isHidden ? 1 : 0).compareTo(b.last.isHidden ? 1 : 0);
+    if (byHidden != 0) return byHidden;
+    final byRank = b.rank.compareTo(a.rank);
+    return byRank != 0 ? byRank : b.last.id.compareTo(a.last.id);
+  }
+
+  /// The latest message's time, moved later by how often the chat was looked at this week.
+  int get rank => last.receivedAt + (views < viewBoostMax ? views : viewBoostMax) * viewBoostMs;
 
   /// What the server says (from the bridge, or guessed); null from an older server.
   final bool? group;
@@ -390,6 +410,7 @@ class Conversation {
         count: j['count'] as int,
         hidden: (j['hidden'] as int?) ?? 0,
         unread: j['unread'] as int,
+        views: (j['views'] as int?) ?? 0,
         group: j['group'] as bool?,
         digestHours: (j['digest_hours'] as int?) ?? 0,
         notify: NotifyLevel.values.asNameMap()[j['notify']] ?? NotifyLevel.all,
@@ -401,6 +422,7 @@ class Conversation {
     int? count,
     int? hidden,
     int? unread,
+    int? views,
     int? digestHours,
     NotifyLevel? notify,
     Digest? digest,
@@ -413,6 +435,7 @@ class Conversation {
         count: count ?? this.count,
         hidden: hidden ?? this.hidden,
         unread: unread ?? this.unread,
+        views: views ?? this.views,
         group: group,
         digestHours: digestHours ?? this.digestHours,
         notify: notify ?? this.notify,

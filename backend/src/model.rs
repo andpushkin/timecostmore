@@ -46,6 +46,8 @@ pub struct Conversation {
     pub hidden: i64,
     /// Received messages newer than the last one read (always 0 for the hidden folder).
     pub unread: i64,
+    /// How many times the owner looked at the chat in the last week (it ranks the list).
+    pub views: i64,
     /// A group or channel (more than one other person writes), not a direct chat.
     pub group: bool,
     /// 0: the AI checks each message; 1, 2 or 4: it summarizes the chat that often instead.

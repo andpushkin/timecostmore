@@ -23,7 +23,11 @@ summary of what was said and rates its urgency. While the owner doesn't open the
 (8 h, 16 h, 24 h, 48 h, then a week, counted from the first message waiting); opening the chat starts over.
 Reading a chat in WhatsApp or Telegram itself counts too: the bridges run with double puppeting (they act as the
 account's own Matrix user), so the phone's read receipts mark the chat read in Sieve, and messages typed on the phone
-show as the owner's own. A chat can be switched back to
+show as the owner's own.
+
+**Chat order:** the chats you look at most come first. Each time you open a chat in Sieve or read it on the phone in
+the last week (once per 30 minutes) counts as 3 hours of recency on top of the time of its latest message, up to 24
+looks. A chat you check daily stays above a busy channel you never open, while one quiet for days drops back. A chat can be switched back to
 checking each message. Every chat also has a **notify** level: every message, medium and high urgency, high only, or
 never (defaults: direct chats every message, groups high only). Messages waiting for a summary never notify on their
 own. Whether a chat is a group comes from the bridge (`com.beeper.room_type`), else from its messages.
@@ -303,11 +307,12 @@ and `/v1/ingest`, which takes the account's forwarder token instead.
 | `POST /v1/ingest-token` | new forwarder token (the old one stops working) |
 | `GET /v1/messages?view=inbox\|hidden&before=<id>&limit=50` | newest first; page with `before` = last id |
 | `POST /v1/messages/{id}/show` | move a hidden message to the inbox (overrides the AI) |
-| `GET /v1/conversations?view=inbox\|hidden\|all` | chats, most recently active first (`all`: chats with a visible message first; `last` is the latest visible message, else the latest hidden one): `{"network","chat_id","chat_name","last":<message>,"count","hidden","unread","group","digest_hours","notify","digest"}`; `digest` is the latest summary or null |
+| `GET /v1/conversations?view=inbox\|hidden\|all` | chats ranked by how often the owner looked at them this week and how recent they are: each view counts as 3 h of recency, up to 24 (`all`: chats with a visible message first; `last` is the latest visible message, else the latest hidden one): `{"network","chat_id","chat_name","last":<message>,"count","hidden","unread","views","group","digest_hours","notify","digest"}`; `views`: looks this week (opened in Sieve, or read on the phone; one per 30 min); `digest` is the latest summary or null |
 | `GET /v1/digests?network=…&chat_id=…&before=<id>&limit=50` | a chat's summaries, newest first: `{"id","summary","urgency":"low\|medium\|high","from_id","to_id","count","created_at"}`, covering the `count` messages from `from_id` to `to_id` |
 | `PUT /v1/chat-settings` | `{"network","chat_id","digest_hours":0\|1\|2\|4,"notify":"all\|medium\|high\|never"}`; `digest_hours` 0 = the AI checks each message |
 | `GET /v1/messages?network=…&chat_id=…` | one chat's messages (with `view`, `before`, `limit`); the inbox includes your replies (`"verdict":"sent"`), `view=all` every message, hidden ones too |
 | `POST /v1/conversations/read` | `{"network","chat_id","last_id"}`: read up to that message |
+| `POST /v1/conversations/view` | `{"network","chat_id"}`: the owner opened the chat (counts toward its rank once per 30 min); answers `{"views"}` for this week |
 | `POST /v1/messages/{id}/reply` | `{"text":"On my way"}`: answer in the message's chat, as you; 200 with the stored reply when sent, 400 for a message not from a connected account or empty/over 4000 characters, 503 while still connecting |
 | `GET /v1/messages/{id}/media` | The photo, video, voice message or file a bridged message carries, fetched from the homeserver as the account's Matrix user (`?thumb=1`: a picture at most 800 px, a video's preview frame); 404 when it has none |
 | `GET /v1/push/config` | Firebase settings for the Android app `{"api_key","app_id","sender_id","project_id"}`; 404 when the server doesn't push |

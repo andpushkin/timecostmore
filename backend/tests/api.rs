@@ -77,6 +77,13 @@ async fn conversations_group_messages_by_chat() {
     let (_, v) = call(&t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
     assert_eq!(v[0]["unread"], 0);
 
+    let view = json!({"network": "whatsapp", "chat_id": "fam"});
+    let (s, v) = call(&t.app, req("POST", "/v1/conversations/view", Some(&u.token), Some(view.clone()))).await;
+    assert_eq!((s, &v["views"]), (StatusCode::OK, &json!(1)), "{v}");
+    assert_eq!(call(&t.app, req("POST", "/v1/conversations/view", Some(&u.token), Some(view))).await.1["views"], 1, "the same visit");
+    let (_, v) = call(&t.app, req("GET", "/v1/conversations", Some(&u.token), None)).await;
+    assert_eq!(v[0]["views"], 1);
+
     assert_eq!(call(&t.app, req("GET", "/v1/conversations?view=hidden", Some(&u.token), None)).await.1, json!([]));
     assert_eq!(call(&t.app, req("GET", "/v1/conversations?view=junk", Some(&u.token), None)).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(call(&t.app, req("GET", "/v1/conversations", Some(&other.token), None)).await.1, json!([]), "per account");

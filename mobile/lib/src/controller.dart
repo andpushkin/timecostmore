@@ -105,7 +105,8 @@ class InboxController extends ChangeNotifier {
   /// The super account is looking at this account: everything can be seen, nothing changed.
   bool get readOnly => account?.readOnly ?? false;
 
-  /// Every chat, those with something to read first, then the most recently active.
+  /// Every chat: those with something visible first, then by how often they were opened this week and how recent
+  /// they are ([Conversation.compare]).
   List<Conversation> conversations = const [];
 
   /// How many chats have unread messages.
@@ -289,7 +290,19 @@ class InboxController extends ChangeNotifier {
       t.hasOlder = page.length >= pageSize;
     }
     await _markRead(t);
+    await _noteView(c);
     _notify();
+  }
+
+  /// Opening a chat counts toward its rank (not from a read-only view); it may move up the list.
+  Future<void> _noteView(Conversation c) async {
+    if (readOnly) return;
+    try {
+      final views = await api.noteView(c.network, c.chatId);
+      conversations = [for (final x in conversations) _same(x, c) ? x.copyWith(views: views) : x]..sort(Conversation.compare);
+    } catch (_) {
+      // Best effort: the order comes back from the server on the next refresh.
+    }
   }
 
   void closeChat() {
@@ -331,8 +344,8 @@ class InboxController extends ChangeNotifier {
 
   static bool _same(Conversation a, Conversation b) => a.network == b.network && a.chatId == b.chatId;
 
-  /// Counts [m] in its chat (a new chat if needed). A message to read moves its chat to the top and becomes
-  /// its preview; a hidden one only adds to the counts.
+  /// Counts [m] in its chat (a new chat if needed). A message to read becomes its chat's preview and places the
+  /// chat by [Conversation.compare]; a hidden one only adds to the counts.
   void _upsertChat(StoredMessage m, {required bool unread}) {
     Conversation? found;
     for (final c in conversations) {
@@ -345,13 +358,13 @@ class InboxController extends ChangeNotifier {
     if (found == null) {
       final chat = Conversation(
           network: m.network, chatId: m.chatId, chatName: m.chatName, last: m, count: 1, hidden: hidden, unread: unread ? 1 : 0);
-      conversations = m.isHidden ? [...rest, chat] : [chat, ...rest];
+      conversations = [...rest, chat]..sort(Conversation.compare);
     } else if (m.isHidden && !found.last.isHidden) {
       final chat = found.copyWith(count: found.count + 1, hidden: found.hidden + 1);
       conversations = [for (final c in conversations) identical(c, found) ? chat : c];
     } else {
       final chat = found.copyWith(last: m, count: found.count + 1, hidden: found.hidden + hidden, unread: found.unread + (unread ? 1 : 0));
-      conversations = [chat, ...rest];
+      conversations = [chat, ...rest]..sort(Conversation.compare);
     }
   }
 

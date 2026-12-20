@@ -978,7 +978,7 @@ mod tests {
             };
         }
         let receipt = |event: &str, user: &str, kind: &str| {
-            serde_json::json!({"type": "m.receipt", "content": {event: {kind: {user: {"ts": 50}}}}})
+            serde_json::json!({"type": "m.receipt", "content": {event: {kind: {user: {"ts": crate::model::now_ms()}}}}})
         };
         let mine = |id: &str, ts: i64| serde_json::json!({"type": "m.room.message", "event_id": id, "sender": "@me:hs",
             "origin_server_ts": ts, "content": {"msgtype": "m.text", "body": format!("mine {id}")}});
@@ -1001,6 +1001,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(unread(), 0, "a receipt on the owner's own message reads everything before it");
+        assert_eq!(store.conversations(crate::model::View::Inbox, 10).unwrap()[0].views, 1, "reading on the phone is a look at the chat (one visit)");
 
         store.record_sent("whatsapp", "!wa:hs", None, "$reply", "mine $reply").unwrap();
         sync!(serde_json::json!({"next_batch": "4", "rooms": {"join": {"!wa:hs": {"timeline": {"events": [mine("$reply", 4)]}}}}}))

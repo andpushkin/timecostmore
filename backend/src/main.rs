@@ -199,6 +199,9 @@ async fn serve(db_path: &str, import: Option<&str>) -> anyhow::Result<()> {
                 Ok(n) => tracing::info!(purged = n, "purged old hidden messages"),
                 Err(e) => tracing::error!(error = %e, "purge failed"),
             }
+            if let Err(e) = purge_db.purge_old_views(now_ms()) {
+                tracing::error!(error = %e, "purging old chat views failed");
+            }
         }
     });
 
