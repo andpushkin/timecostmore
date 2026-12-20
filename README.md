@@ -19,7 +19,8 @@ refuses, the message is **shown** (`ai_status: "unavailable"`), so nothing impor
 
 **Group chats** aren't checked message by message: their messages show at once, and once the chat has been quiet
 for an hour, or at the latest 4 hours (or 1 or 2, set per chat) after the first message waiting, the AI writes a short
-summary of what was said and rates its urgency. A chat can be switched back to
+summary of what was said and rates its urgency. While the owner doesn't open the chat, each summary waits longer
+(8 h, 16 h, 24 h, 48 h, then a week, counted from the first message waiting); opening the chat starts over. A chat can be switched back to
 checking each message. Every chat also has a **notify** level: every message, medium and high urgency, high only, or
 never (defaults: direct chats every message, groups high only). Messages waiting for a summary never notify on their
 own. Whether a chat is a group comes from the bridge (`com.beeper.room_type`), else from its messages.

@@ -286,24 +286,35 @@ impl Db {
         Ok(())
     }
 
-    /// Chats (account, network, chat) whose summary is due at `now` (ms): an hour has passed since their
-    /// newest message waiting for one, or, for a chat that keeps talking, the oldest arrived at least the
-    /// chat's interval ago (4 h unless set; a chat switched to checking each message gets its leftovers
-    /// summarized at once).
+    /// Chats (account, network, chat) whose summary is due at `now` (ms). See [`digest_due`].
     pub fn due_digests(&self, now: i64) -> anyhow::Result<Vec<(i64, String, String)>> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT m.account_id, m.network, m.chat_id FROM messages m
-             LEFT JOIN chat_settings cs ON cs.account_id = m.account_id AND cs.network = m.network AND cs.chat_id = m.chat_id
-             WHERE m.ai_status = 'digest' AND m.verdict = 'shown'
-               AND m.id > (SELECT COALESCE(MAX(d.to_id), 0) FROM digests d
-                           WHERE d.account_id = m.account_id AND d.network = m.network AND d.chat_id = m.chat_id)
-             GROUP BY m.account_id, m.network, m.chat_id
-             HAVING MAX(m.received_at) + 3600000 <= ?1
-                 OR MIN(m.received_at) + COALESCE(MAX(cs.digest_hours), 4) * 3600000 <= ?1",
+            "SELECT p.account_id, p.network, p.chat_id, p.first, p.last, p.hours,
+                    (SELECT COUNT(*) FROM digests d
+                     WHERE d.account_id = p.account_id AND d.network = p.network AND d.chat_id = p.chat_id
+                       AND d.to_id > COALESCE((SELECT r.last_read_id FROM chat_reads r
+                                               WHERE r.account_id = p.account_id AND r.network = p.network AND r.chat_id = p.chat_id), 0))
+             FROM (SELECT m.account_id, m.network, m.chat_id, MIN(m.received_at) AS first, MAX(m.received_at) AS last,
+                          COALESCE(MAX(cs.digest_hours), 4) AS hours
+                   FROM messages m
+                   LEFT JOIN chat_settings cs ON cs.account_id = m.account_id AND cs.network = m.network AND cs.chat_id = m.chat_id
+                   WHERE m.ai_status = 'digest' AND m.verdict = 'shown'
+                     AND m.id > (SELECT COALESCE(MAX(d.to_id), 0) FROM digests d
+                                 WHERE d.account_id = m.account_id AND d.network = m.network AND d.chat_id = m.chat_id)
+                   GROUP BY m.account_id, m.network, m.chat_id) p",
         )?;
-        let rows = stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let rows = stmt.query_map([], |r| {
+            Ok(((r.get(0)?, r.get(1)?, r.get(2)?), digest_due(now, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+        })?;
+        let mut due = Vec::new();
+        for row in rows {
+            let (chat, is_due) = row?;
+            if is_due {
+                due.push(chat);
+            }
+        }
+        Ok(due)
     }
 
     /// Forgets a device Firebase says is gone.
@@ -316,6 +327,27 @@ impl Db {
     pub fn purge_hidden_older_than(&self, cutoff_ms: i64) -> anyhow::Result<usize> {
         Ok(self.lock().execute("DELETE FROM messages WHERE verdict = 'hidden' AND received_at < ?1", [cutoff_ms])?)
     }
+}
+
+/// Hours a chat's summary waits while the owner hasn't opened the chat since its last 1, 2, 3, 4, or 5 and more
+/// summaries.
+pub const UNSEEN_SUMMARY_WAIT_HOURS: [i64; 5] = [8, 16, 24, 48, 168];
+
+/// Whether a chat's summary is due at `now` (ms), given its first and last message waiting for one (`received_at`),
+/// its setting (`hours`: 1, 2 or 4; 0 = checking each message now, so leftovers go at once) and how many of its
+/// summaries the owner hasn't seen (written after the last message read). With every summary seen: once the chat
+/// has been quiet for an hour, or `hours` after the first message waiting. Otherwise the wait grows with each
+/// unseen summary, up to a week, and opening the chat starts over.
+pub fn digest_due(now: i64, first: i64, last: i64, hours: i64, unseen: i64) -> bool {
+    const HOUR: i64 = 3_600_000;
+    if hours == 0 {
+        return true;
+    }
+    if unseen == 0 {
+        return last + HOUR <= now || first + hours * HOUR <= now;
+    }
+    let step = (unseen as usize).min(UNSEEN_SUMMARY_WAIT_HOURS.len()) - 1;
+    first + UNSEEN_SUMMARY_WAIT_HOURS[step] * HOUR <= now
 }
 
 impl Store {
@@ -1189,6 +1221,43 @@ mod tests {
         s.put_chat_settings(&ChatSettings { network: "whatsapp".into(), chat_id: "busy".into(), group: true, digest_hours: 2, notify: Notify::High })
             .unwrap();
         assert!(due(t0 + 2 * hour).contains(&"busy".to_owned()), "a chat set to 2 h");
+    }
+
+    #[test]
+    fn a_chat_left_unopened_waits_longer_for_each_summary_until_it_is_opened() {
+        let db = Db::open_memory().unwrap();
+        let s = db.account(1);
+        let (hour, mut t) = (3_600_000, 1_000_000_000_000_i64);
+        let mut n = 0;
+        let mut pending_at = |t: i64| {
+            n += 1;
+            let id = put_digest_pending(&s, &group_msg(&format!("n{n}"), "news", "anna", "hi"));
+            s.lock().execute("UPDATE messages SET received_at = ?1 WHERE id = ?2", (t, id)).unwrap();
+            id
+        };
+        let due = |now: i64| !db.due_digests(now).unwrap().is_empty();
+        let summary = || Summary { summary: "news".into(), urgency: Urgency::Low };
+
+        let id = pending_at(t);
+        assert!(due(t + hour), "opened (never summarized): an hour of quiet is enough");
+        s.record_digest("whatsapp", "news", id, &summary()).unwrap();
+        for wait in [8, 16, 24, 48, 168, 168] {
+            t += 200 * hour;
+            let id = pending_at(t);
+            assert!(!due(t + hour), "summaries unseen: no early summary after a quiet hour");
+            assert!(!due(t + wait * hour - 1), "waits {wait} h");
+            assert!(due(t + wait * hour), "due after {wait} h");
+            s.record_digest("whatsapp", "news", id, &summary()).unwrap();
+        }
+
+        s.mark_read("whatsapp", "news", n_last(&s)).unwrap();
+        t += 200 * hour;
+        pending_at(t);
+        assert!(due(t + hour), "opening the chat starts over: an hour of quiet again");
+    }
+
+    fn n_last(s: &Store) -> i64 {
+        s.chat_messages(View::Inbox, "whatsapp", "news", None, 1).unwrap()[0].id
     }
 
     #[test]

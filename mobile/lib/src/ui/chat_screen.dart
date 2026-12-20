@@ -507,7 +507,8 @@ class ChatSettingsSheet extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
                     child: Text(
-                      'Messages waiting for a summary never notify on their own; the summary does, if urgent enough.',
+                      'Messages waiting for a summary never notify on their own; the summary does, if urgent enough. '
+                      'While you don’t open the chat, each summary waits longer: 8 h, 16 h, 24 h, 2 days, then a week.',
                       style: theme.textTheme.bodySmall,
                     ),
                   ),

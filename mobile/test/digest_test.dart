@@ -199,6 +199,7 @@ void main() {
     expect(fake.chatSettings['whatsapp|!room:hs'], {'network': 'whatsapp', 'chat_id': '!room:hs', 'digest_hours': 1, 'notify': 'medium'});
     expect((c.conversations.first.digestHours, c.conversations.first.notify), (1, NotifyLevel.medium));
     expect(find.textContaining('Messages waiting for a summary never notify'), findsOneWidget);
+    expect(find.textContaining('each summary waits longer: 8 h, 16 h, 24 h, 2 days, then a week'), findsOneWidget);
   });
 
   testWidgets('a read-only view can see a chat’s settings but not change them', (tester) async {
