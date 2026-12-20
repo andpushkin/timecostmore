@@ -29,6 +29,9 @@ class HomeScreen extends StatefulWidget {
   static const searchKey = Key('chat-search');
   static const allFilterKey = Key('filter-all');
   static const unreadFilterKey = Key('filter-unread');
+  static Key networkFilterKey(String network) => Key('filter-network-$network');
+  static const directFilterKey = Key('filter-direct');
+  static const groupsFilterKey = Key('filter-groups');
 
   /// From this width on, the chat opens beside the list (computers, tablets in landscape).
   static const wideWidth = 900.0;
@@ -349,7 +352,8 @@ class _Welcome extends StatelessWidget {
   }
 }
 
-/// Every chat, those with something to read first, with a search box and an Unread filter; a tap opens one.
+/// Every chat, in the controller's order, with a search box and filters (Unread; messenger; direct or group chats)
+/// that apply as they are picked; a tap opens one.
 class _ChatList extends StatefulWidget {
   const _ChatList({required this.controller, required this.onOpen, this.selected});
 
@@ -377,19 +381,38 @@ class _ChatListState extends State<_ChatList> {
   Widget build(BuildContext context) {
     final p = Palette.of(context);
     final q = _search.text.trim().toLowerCase();
-    final all = widget.controller.conversations;
+    final ctl = widget.controller;
+    final all = ctl.conversations;
     final chats = [
       for (final c in all)
         if ((!_unreadOnly || c.unread > 0) &&
+            ctl.passesFilters(c) &&
             (q.isEmpty || c.label.toLowerCase().contains(q) || c.preview.toLowerCase().contains(q)))
           c,
     ];
+    // A messenger chip only when there is more than one to choose from (and for one still picked).
+    final networks = {for (final c in all) c.network, ...ctl.networkFilter}.toList()..sort();
+    final filtering = ctl.networkFilter.isNotEmpty || ctl.groupFilter.isNotEmpty;
     final sel = widget.selected;
     Widget filter(Key key, String label, bool selected, VoidCallback onTap) => ChoiceChip(
       key: key,
       label: Text(label),
       selected: selected,
       showCheckmark: false,
+      shape: const StadiumBorder(),
+      side: BorderSide.none,
+      backgroundColor: p.panel,
+      selectedColor: p.accent.withValues(alpha: 0.18),
+      labelStyle: TextStyle(color: selected ? p.accent : p.muted, fontWeight: FontWeight.w500),
+      onSelected: (_) => onTap(),
+    );
+    Widget check(Key key, String label, bool selected, VoidCallback onTap, {IconData? icon, Color? iconColor}) => FilterChip(
+      key: key,
+      avatar: icon == null || selected ? null : Icon(icon, size: 16, color: iconColor),
+      label: Text(label),
+      selected: selected,
+      showCheckmark: true,
+      checkmarkColor: p.accent,
       shape: const StadiumBorder(),
       side: BorderSide.none,
       backgroundColor: p.panel,
@@ -420,13 +443,32 @@ class _ChatListState extends State<_ChatList> {
               ),
             ),
           ),
-          Padding(
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
             child: Row(
               children: [
                 filter(HomeScreen.allFilterKey, 'All', !_unreadOnly, () => setState(() => _unreadOnly = false)),
                 const SizedBox(width: 8),
                 filter(HomeScreen.unreadFilterKey, 'Unread', _unreadOnly, () => setState(() => _unreadOnly = true)),
+                const SizedBox(width: 12),
+                if (networks.length > 1)
+                  for (final n in networks) ...[
+                    check(
+                      HomeScreen.networkFilterKey(n),
+                      networkName(n),
+                      ctl.networkFilter.contains(n),
+                      () => ctl.toggleNetworkFilter(n),
+                      icon: networkIcon(n),
+                      iconColor: networkColor(n),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                check(HomeScreen.directFilterKey, 'Direct', ctl.groupFilter.contains(false), () => ctl.toggleGroupFilter(false),
+                    icon: Icons.person_outline),
+                const SizedBox(width: 8),
+                check(HomeScreen.groupsFilterKey, 'Groups', ctl.groupFilter.contains(true), () => ctl.toggleGroupFilter(true),
+                    icon: Icons.group_outlined),
               ],
             ),
           ),
@@ -441,6 +483,8 @@ class _ChatListState extends State<_ChatList> {
                           child: Text(
                             all.isEmpty
                                 ? 'No messages yet'
+                                : filtering
+                                ? 'No chats match the filters'
                                 : (_unreadOnly && q.isEmpty ? 'No unread chats' : 'No chats found'),
                             style: TextStyle(color: p.muted),
                           ),

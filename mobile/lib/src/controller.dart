@@ -109,6 +109,24 @@ class InboxController extends ChangeNotifier {
   /// they are ([Conversation.compare]).
   List<Conversation> conversations = const [];
 
+  /// Chat list filters, picked on the main screen; none picked in a set means no limit. [networkFilter]: the
+  /// networks to show; [groupFilter]: true for groups and channels, false for direct chats.
+  final Set<String> networkFilter = {};
+  final Set<bool> groupFilter = {};
+
+  bool passesFilters(Conversation c) =>
+      (networkFilter.isEmpty || networkFilter.contains(c.network)) && (groupFilter.isEmpty || groupFilter.contains(c.isGroup));
+
+  void toggleNetworkFilter(String network) {
+    if (!networkFilter.remove(network)) networkFilter.add(network);
+    _notify();
+  }
+
+  void toggleGroupFilter(bool group) {
+    if (!groupFilter.remove(group)) groupFilter.add(group);
+    _notify();
+  }
+
   /// How many chats have unread messages.
   int get unreadChats => conversations.where((c) => c.unread > 0).length;
 
