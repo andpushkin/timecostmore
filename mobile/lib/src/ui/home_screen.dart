@@ -1,3 +1,6 @@
+import 'dart:math';
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -36,6 +39,12 @@ class HomeScreen extends StatefulWidget {
   /// From this width on, the chat opens beside the list (computers, tablets in landscape).
   static const wideWidth = 900.0;
 
+  /// The chat list beside the open chat, and the border between them that the mouse drags to resize it.
+  static const listPaneKey = Key('list-pane');
+  static const splitterKey = Key('list-splitter');
+  static const minListWidth = 280.0;
+  static const minChatWidth = 400.0;
+
   final InboxController controller;
   final VoidCallback onSignOut;
 
@@ -62,6 +71,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Wide screens: the chat open next to the list.
   Conversation? _open;
+
+  /// The chat list's width while its border is being dragged.
+  double? _dragWidth;
 
   @override
   void initState() {
@@ -220,47 +232,71 @@ class _HomeScreenState extends State<HomeScreen> {
     final open = _open;
     final Widget content;
     if (_tab == 0) {
-      content = Row(
-        children: [
-          SizedBox(
-            width: (width * 0.3).clamp(320.0, 440.0),
-            child: Column(
-              children: [
-                Container(
-                  color: p.list,
-                  padding: const EdgeInsets.fromLTRB(20, 16, 16, 4),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Chats',
-                          style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
+      content = LayoutBuilder(builder: (context, box) {
+        const grip = 9.0;
+        final widest = max(HomeScreen.minListWidth, box.maxWidth - grip - HomeScreen.minChatWidth);
+        double fit(double w) => w.clamp(HomeScreen.minListWidth, widest);
+        final listWidth = fit(_dragWidth ?? c.listWidth ?? (width * 0.3).clamp(320.0, 440.0));
+        return Row(
+          children: [
+            SizedBox(
+              key: HomeScreen.listPaneKey,
+              width: listWidth,
+              child: Column(
+                children: [
+                  Container(
+                    color: p.list,
+                    padding: const EdgeInsets.fromLTRB(20, 16, 16, 4),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Chats',
+                            style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
+                          ),
                         ),
-                      ),
-                      if (_demoChip() case final chip?) Padding(padding: const EdgeInsets.only(right: 12), child: chip),
-                      _liveDot(c),
-                    ],
+                        if (_demoChip() case final chip?) Padding(padding: const EdgeInsets.only(right: 12), child: chip),
+                        _liveDot(c),
+                      ],
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: _ChatList(controller: c, selected: open, onOpen: (conv) => setState(() => _open = conv)),
-                ),
-              ],
+                  Expanded(
+                    child: _ChatList(controller: c, selected: open, onOpen: (conv) => setState(() => _open = conv)),
+                  ),
+                ],
+              ),
             ),
-          ),
-          const VerticalDivider(width: 1),
-          Expanded(
-            child: open == null
-                ? const _Welcome(key: HomeScreen.welcomeKey)
-                : ChatScreen(
-                    key: ValueKey('chat-${open.network}-${open.chatId}'),
-                    controller: c,
-                    conversation: open,
-                    embedded: true,
-                  ),
-          ),
-        ],
-      );
+            // Drag to resize the list (kept for next time); a double click goes back to the automatic width.
+            MouseRegion(
+              cursor: SystemMouseCursors.resizeColumn,
+              child: GestureDetector(
+                key: HomeScreen.splitterKey,
+                behavior: HitTestBehavior.opaque,
+                dragStartBehavior: DragStartBehavior.down,
+                onHorizontalDragStart: (_) => setState(() => _dragWidth = listWidth),
+                onHorizontalDragUpdate: (d) => setState(() => _dragWidth = fit((_dragWidth ?? listWidth) + d.delta.dx)),
+                onHorizontalDragEnd: (_) {
+                  final w = _dragWidth;
+                  setState(() => _dragWidth = null);
+                  if (w != null) c.setListWidth(w);
+                },
+                onDoubleTap: () => c.setListWidth(null),
+                child: const SizedBox(width: grip, child: Center(child: VerticalDivider(width: 1))),
+              ),
+            ),
+            Expanded(
+              child: open == null
+                  ? const _Welcome(key: HomeScreen.welcomeKey)
+                  : ChatScreen(
+                      key: ValueKey('chat-${open.network}-${open.chatId}'),
+                      controller: c,
+                      conversation: open,
+                      embedded: true,
+                    ),
+            ),
+          ],
+        );
+      });
     } else {
       content = Scaffold(
         appBar: AppBar(automaticallyImplyLeading: false, title: Text(_titles[_tab])),

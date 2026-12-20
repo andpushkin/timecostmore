@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -7,6 +8,7 @@ import 'api.dart';
 import 'models.dart';
 import 'notifier.dart';
 import 'platform.dart';
+import 'prefs.dart';
 import 'push.dart';
 
 /// Inserts [m] keeping the list sorted by id, newest first; ignores duplicates.
@@ -38,9 +40,13 @@ class ChatThread {
 
 /// App state: the chats, the open chat, contacts with their policies, and settings.
 class InboxController extends ChangeNotifier {
-  InboxController(this.api, {Notifier? notifier, PushService? push})
+  InboxController(this.api, {Notifier? notifier, PushService? push, Prefs? prefs})
       : notifier = notifier ?? defaultNotifier(),
-        push = push ?? defaultPush();
+        push = push ?? defaultPush(),
+        prefs = prefs ?? MemoryPrefs();
+
+  /// Choices kept on this device: the chat list filters.
+  final Prefs prefs;
 
   /// This phone's push notifications (Android).
   final PushService push;
@@ -114,17 +120,61 @@ class InboxController extends ChangeNotifier {
   final Set<String> networkFilter = {};
   final Set<bool> groupFilter = {};
 
+  static const _filtersKey = 'chat_filters';
+  static const _listWidthKey = 'chat_list_width';
+
+  /// On wide screens, the chat list's width as the owner dragged it; null: automatic.
+  double? listWidth;
+
+  /// Keeps the chat list's width ([listWidth]; null goes back to automatic) for the next launches too.
+  Future<void> setListWidth(double? width) async {
+    listWidth = width;
+    _notify();
+    try {
+      await prefs.write(_listWidthKey, width?.toStringAsFixed(1) ?? '');
+    } catch (_) {
+      // Best effort: the width still applies until the app is closed.
+    }
+  }
+
+  /// The filters picked and the list width set last time, read once (before the first list shows).
+  late final Future<void> _prefsLoaded = () async {
+    try {
+      listWidth = double.tryParse(await prefs.read(_listWidthKey) ?? '');
+    } catch (_) {
+      listWidth = null;
+    }
+    try {
+      final saved = jsonDecode(await prefs.read(_filtersKey) ?? '{}') as Map<String, dynamic>;
+      networkFilter.addAll((saved['networks'] as List? ?? const []).cast<String>());
+      groupFilter.addAll((saved['groups'] as List? ?? const []).cast<bool>());
+    } catch (_) {
+      // Unreadable (or from another version): start without filters.
+      networkFilter.clear();
+      groupFilter.clear();
+    }
+  }();
+
+  Future<void> _saveFilters() async {
+    _notify();
+    try {
+      await prefs.write(_filtersKey, jsonEncode({'networks': networkFilter.toList(), 'groups': groupFilter.toList()}));
+    } catch (_) {
+      // Best effort: the filters still apply until the app is closed.
+    }
+  }
+
   bool passesFilters(Conversation c) =>
       (networkFilter.isEmpty || networkFilter.contains(c.network)) && (groupFilter.isEmpty || groupFilter.contains(c.isGroup));
 
-  void toggleNetworkFilter(String network) {
+  Future<void> toggleNetworkFilter(String network) {
     if (!networkFilter.remove(network)) networkFilter.add(network);
-    _notify();
+    return _saveFilters();
   }
 
-  void toggleGroupFilter(bool group) {
+  Future<void> toggleGroupFilter(bool group) {
     if (!groupFilter.remove(group)) groupFilter.add(group);
-    _notify();
+    return _saveFilters();
   }
 
   /// How many chats have unread messages.
@@ -173,6 +223,7 @@ class InboxController extends ChangeNotifier {
   Future<void> refresh() async {
     loading = true;
     _notify();
+    await _prefsLoaded;
     await _guard(() async {
       final r = await Future.wait<Object>([
         api.conversations(view: Folder.all),

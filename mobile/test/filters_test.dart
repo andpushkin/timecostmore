@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sieve_inbox/src/api.dart';
 import 'package:sieve_inbox/src/controller.dart';
+import 'package:sieve_inbox/src/prefs.dart';
 import 'package:sieve_inbox/src/ui/home_screen.dart';
 
 import 'fixtures.dart';
@@ -75,6 +76,34 @@ void main() {
     await tester.tap(find.textContaining('Messages').last);
     await tester.pumpAndSettle();
     expect(shown(tester), ['Dev news', 'Bob']);
+  });
+
+  test('the picked filters are remembered after a reload', () async {
+    final prefs = MemoryPrefs();
+    final fake = fourChats();
+    final first = InboxController(SieveApi('https://h.example', 't', client: fake.client), prefs: prefs);
+    await first.refresh();
+    await first.toggleNetworkFilter('telegram');
+    await first.toggleGroupFilter(true);
+    first.dispose();
+
+    final again = InboxController(SieveApi('https://h.example', 't', client: fake.client), prefs: prefs);
+    await again.refresh();
+    expect(again.networkFilter, {'telegram'});
+    expect(again.groupFilter, {true});
+    await again.toggleNetworkFilter('telegram');
+    final third = InboxController(SieveApi('https://h.example', 't', client: fake.client), prefs: prefs);
+    await third.refresh();
+    expect(third.networkFilter, isEmpty);
+    expect(third.groupFilter, {true});
+  });
+
+  test('a saved value that cannot be read leaves the filters off', () async {
+    final prefs = MemoryPrefs()..values['chat_filters'] = 'not json';
+    final c = InboxController(SieveApi('https://h.example', 't', client: fourChats().client), prefs: prefs);
+    await c.refresh();
+    expect(c.networkFilter, isEmpty);
+    expect(c.groupFilter, isEmpty);
   });
 
   testWidgets('with chats from one messenger only, there is no messenger chip to pick', (tester) async {

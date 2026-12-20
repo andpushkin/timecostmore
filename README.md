@@ -140,7 +140,7 @@ The backend uses about 7 MB of RAM when idle.
 password (or **Create an account**), **Continue with Google**, or **Try the demo**. The web app at `/` shows only
 **Sign in with Google**; `/test` shows the full sign-in. It looks like WhatsApp: on a phone one screen at a time with
 the sections at the bottom; on a computer (900 px and wider) like WhatsApp Web, the sections on the left edge, the chat
-list (search; All / Unread; filters by messenger and by direct or group chats, which combine and apply at once) and the open chat beside it. Its sections:
+list (search; All / Unread; filters by messenger and by direct or group chats, which combine, apply at once and are remembered on the device) and the open chat beside it; drag the border between them to resize the list (remembered; a double click goes back to the automatic width). Its sections:
 
 - **Messages** (live) is one list of chats like a messenger's: avatar, name, latest message, time and unread count,
   the most recent first (chats holding only hidden messages come last). A chat opens as a conversation (bubbles by

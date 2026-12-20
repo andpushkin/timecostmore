@@ -6,6 +6,7 @@ import '../controller.dart';
 import '../demo.dart';
 import '../models.dart';
 import '../platform.dart';
+import '../prefs.dart';
 import 'home_screen.dart';
 import 'palette.dart';
 import 'signin_screen.dart';
@@ -76,7 +77,7 @@ class _SieveAppState extends State<SieveApp> {
     _demo = null;
     _config = c;
     if (c != null && c.signedIn) {
-      _controller = InboxController(SieveApi(c.url, c.token))..keepLive();
+      _controller = InboxController(SieveApi(c.url, c.token), prefs: SecurePrefs())..keepLive();
     }
   }
 
